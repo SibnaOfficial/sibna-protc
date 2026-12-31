@@ -10,13 +10,16 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 /// Message header size
 const MESSAGE_HEADER_SIZE: usize = 8 + 8 + 8; // message_number + timestamp + padding
 
-/// Maximum message age in seconds (24 hours - allows offline/delayed delivery)
-/// This Encryptor-level check is a secondary defense; Double Ratchet provides
-/// forward secrecy. Tighten to 300 for high-security deployments.
+/// Replay-eviction window in seconds (24 hours). Entries in
+/// `seen_numbers` older than this are evicted. This is NOT a message
+/// acceptance cutoff: decryption no longer rejects old messages by age
+/// (audit F-002 — delayed delivery must work; replay is prevented by
+/// seen_numbers/sequence tracking and server queue TTL).
 const MAX_MESSAGE_AGE_SECS: u64 = 86400;
 
-/// Clock skew tolerance in seconds (30 seconds)
-const CLOCK_SKEW_TOLERANCE_SECS: u64 = 30;
+/// Clock skew tolerance in seconds for future timestamps.
+/// Aligned with the Python ratchet (300s) for interop.
+const CLOCK_SKEW_TOLERANCE_SECS: u64 = 300;
 
 /// ChaCha20-Poly1305 encryptor with per-message sequence numbers and replay detection.
 ///
@@ -183,19 +186,20 @@ impl Encryptor {
                 .map_err(|_| CryptoError::InvalidCiphertext)?,
         );
 
-        // Check timestamp (prevent replay of old messages)
+        // Check timestamp (audit F-002/H7): reject only far-future stamps.
+        // No past-age rejection: legitimately delayed messages (offline
+        // queue up to 7 days, store-and-forward) must decrypt regardless
+        // of age — replay is prevented by seen_numbers + per-session
+        // sequence tracking, expiration by the server queue TTL. This
+        // matches the Python ratchet. Comparisons use saturating math so
+        // attacker-controlled timestamps cannot overflow-panic (release
+        // profile has overflow-checks on).
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| CryptoError::EncryptionFailed)?
             .as_secs();
 
-        // Check for clock skew
-        if timestamp > now + CLOCK_SKEW_TOLERANCE_SECS {
-            return Err(CryptoError::InvalidCiphertext);
-        }
-
-        // Check message age
-        if now > timestamp + MAX_MESSAGE_AGE_SECS {
+        if timestamp > now.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
             return Err(CryptoError::InvalidCiphertext);
         }
 

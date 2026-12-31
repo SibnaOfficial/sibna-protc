@@ -63,7 +63,7 @@ def bob_bundle(bob_keys):
     bob_ed, bob_x = bob_keys
     bob_spk = X25519KeyPair.from_seed(bytes.fromhex("63" * 32))
     bob_opk = X25519KeyPair.from_seed(bytes.fromhex("64" * 32))
-    return PreKeyBundle(
+    bundle = PreKeyBundle(
         identity_key=bob_ed.public_key,
         x25519_identity_key=bob_x.public_key,
         signed_prekey=bob_spk.public_key,
@@ -71,3 +71,6 @@ def bob_bundle(bob_keys):
         onetime_prekey=bob_opk.public_key,
         device_id=bytes(16),
     )
+    # Whole-bundle signature is mandatory (audit F-01 fix).
+    bundle.bundle_signature = bob_ed.sign(bundle.signing_bytes())
+    return bundle

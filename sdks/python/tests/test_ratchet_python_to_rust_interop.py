@@ -42,7 +42,7 @@ RUST_CT_PATH = os.path.join(tempfile.gettempdir(), "sibna_rust_ratchet_ct.json")
 
 
 def _make_bundle(identity_ed, identity_x, spk, opk=None):
-    return PreKeyBundle(
+    bundle = PreKeyBundle(
         identity_key=identity_ed.public_key,
         x25519_identity_key=identity_x.public_key,
         signed_prekey=spk.public_key,
@@ -50,6 +50,8 @@ def _make_bundle(identity_ed, identity_x, spk, opk=None):
         onetime_prekey=opk.public_key if opk else None,
         device_id=bytes(16),
     )
+    bundle.bundle_signature = identity_ed.sign(bundle.signing_bytes())
+    return bundle
 
 
 @pytest.mark.interop
@@ -70,6 +72,7 @@ def test_python_encrypt_writes_ciphertexts_for_rust():
         onetime_prekey=bob_opk.public_key,
         device_id=bytes(16),
     )
+    bundle.bundle_signature = bob_ed.sign(bundle.signing_bytes())
 
     result = x3dh_initiator(alice_x, alice_eph, bundle)
 

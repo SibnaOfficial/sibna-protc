@@ -1,4 +1,4 @@
-# Threat Model — Sibna Protocol v3.0.1
+# Threat Model — Sibna Protocol v3.0.2
 
 ## 1. Assets
 
@@ -50,11 +50,11 @@ The protocol is analyzed against a **Dolev-Yao** adversary with the following ca
 | Signed prekeys | Ed25519 signature over `SibnaSignedPreKey_v3` + SPK | Prekey authenticity |
 | Session keys | Double Ratchet (HMAC-SHA256 symmetric + X25519 DH ratchet) | Forward secrecy + break-in recovery |
 | Transcript binding | BLAKE3 + HKDF-SHA256 with `SibnaX3DH_TranscriptBind_v3` | Session binding |
-| Post-quantum | ML-KEM-768 hybrid in X3DH (default ON) | Quantum resistance (if `pqc` feature enabled) |
-| Metadata | Block-aligned padding with random prefix/suffix | Traffic analysis resistance (partial) |
-| Identity verification | Safety numbers (SHA-512 fingerprint, 80 digits) | MITM detection (if verified out-of-band) |
-| Stored state | Argon2id + ChaCha20-Poly1305 encryption, HMAC-authenticated manifest | At-rest protection (partial) |
-| Replay protection | Time-bounded message number window | Replay attack mitigation |
+| Post-quantum | ML-KEM-768 hybrid in X3DH (Rust `pqc` feature default ON; Python opt-in `use_pq=True`, responder `require_pq=True` rejects silent downgrade) | Quantum resistance when negotiated |
+| Metadata | Block-aligned padding with random prefix/suffix (primitive implemented; not applied by default in sessions) | Traffic analysis resistance (partial) |
+| Identity verification | Safety numbers (SHA-512 fingerprint, 80 digits) + optional identity pinning at handshake | MITM detection (if verified out-of-band) |
+| Stored state | ChaCha20-Poly1305 encryption (Rust: Argon2id password KDF; Python: Argon2id for password-derived keys via argon2-cffi, HKDF AEAD/MAC subkeys for raw keys), HMAC-authenticated manifest, mandatory sequence number | At-rest protection (partial; whole-pair rollback is residual — see §5) |
+| Replay protection | Server message_id dedup (after signature verification, scoped sender:recipient:message, 48 h) + ratchet sequence/skipped-key consumption + transactional group decrypt. No wall-clock age cutoff: delayed messages remain decryptable | Replay attack mitigation |
 | Stored-state rollback | Sequence-number manifest with HMAC; load refuses when manifest is missing, the HMAC fails, the blob hash mismatches, or the payload sequence number is below the manifest sequence number | Protects integrity and detects single-file rollback; does NOT prevent restoration of an older (data + manifest) pair by an attacker who controls all local storage |
 
 ## 5. Limitations and Unverified Claims
@@ -83,7 +83,7 @@ The remaining limitations below are unchanged.
 The following risks remain after applying all protections:
 
 1. **Man-in-the-middle before safety number verification**: TOFU applies until users verify safety numbers out-of-band.
-2. **Local key theft**: Filesystem access to keystore or storage blobs can reveal past and current keys (protected only by Argon2id-derived encryption).
+2. **Local key theft**: Filesystem access to keystore or storage blobs can reveal past and current keys (protected only by the storage encryption layer — Argon2id-derived in Rust/password mode, HKDF-subkeyed raw-key mode in Python).
 3. **Metadata leakage**: The relay observes sender, recipient, timing, and message size. Padding obscures content size but not communication patterns.
 4. **Quantum attack on X25519-only sessions**: If `pqc` is disabled, a sufficiently powerful quantum computer breaks X25519 key agreement.
 5. **Implementation bugs**: Cryptographic implementations may contain subtle bugs despite passing test suites.

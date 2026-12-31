@@ -1,3 +1,7 @@
+!!! SUPERSEDED (2026-12-29): Historical repair summary from a different checkout.
+!!! Paths/branch, version counts, and several “fixed” claims below no longer match
+!!! this tree. Current verified record: SECURITY_AUDIT_REPORT.md. History only.
+
 === SIBNA PROTOCOL V3.0.2 REPAIR SUMMARY ===
 
 FRESH GIT CHECKOUT: C:\Users\benso\source\sibna-protc-git (branch release/3.0.2)

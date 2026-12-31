@@ -1,4 +1,4 @@
-//! Sibna Protocol v3.0.1 "Fortress"
+//! Sibna Protocol v3.0.2 "Fortress"
 //!
 //! An independent Rust implementation of the Signal Protocol (X3DH + Double Ratchet)
 //! designed for integration into commercial and open-source applications.
@@ -970,6 +970,15 @@ impl SecureContext {
     }
 
     pub fn save_to_disk(&self, path: &std::path::Path) -> ProtocolResult<()> {
+        self.save_to_disk_with_anchor(path, None)
+    }
+
+    /// Save the context to disk with an optional external anchor for rollback protection.
+    pub fn save_to_disk_with_anchor(
+        &self,
+        path: &std::path::Path,
+        anchor: Option<&dyn crate::storage::ExternalAnchor>,
+    ) -> ProtocolResult<()> {
         let keystore = self.keystore.read();
         let sessions = self.sessions.read();
         let groups = self.groups.read();
@@ -988,12 +997,22 @@ impl SecureContext {
             &*groups,
             seq + 1,
             self.device_id,
+            anchor,
         )
     }
 
     /// Load the entire context from disk.
     #[allow(unreachable_code, unused_variables)]
     pub fn load_from_disk(path: &std::path::Path, password: &[u8]) -> ProtocolResult<Self> {
+        Self::load_from_disk_with_anchor(path, password, None)
+    }
+
+    /// Load the entire context from disk with an optional external anchor for rollback protection.
+    pub fn load_from_disk_with_anchor(
+        path: &std::path::Path,
+        password: &[u8],
+        anchor: Option<&dyn crate::storage::ExternalAnchor>,
+    ) -> ProtocolResult<Self> {
         // We use a dummy key first just to read the header/salt.
         // Or we can modify SecureStorage to return the salt *before* decryption.
         // For efficiency, we'll try to read the MAGIC + SALT directly.
@@ -1033,7 +1052,11 @@ impl SecureContext {
             }
         };
 
-        let (payload, _) = crate::storage::SecureStorage::load_context(path, &*storage_key)?;
+        let (payload, _) = crate::storage::SecureStorage::load_context(
+            path,
+            &*storage_key,
+            anchor,
+        )?;
 
         let config = payload.sessions._config.clone();
         // Restore the device ID that was saved with the context. Loading

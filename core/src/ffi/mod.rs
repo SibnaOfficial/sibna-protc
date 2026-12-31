@@ -99,7 +99,12 @@ impl ByteBuffer {
     /// Caller must ensure the buffer was created with `ByteBuffer::new` and has not been freed.
     /// After this call, the buffer's `data` pointer is set to null, so `free` is a no-op.
     pub unsafe fn to_vec(&mut self) -> Vec<u8> {
-        if self.data.is_null() {
+        if self.data.is_null() || self.len > self.capacity {
+            // Corrupt/foreign buffer (len > capacity): refuse to reconstruct
+            // a Vec from inconsistent parts (would be UB).
+            self.data = ptr::null_mut();
+            self.len = 0;
+            self.capacity = 0;
             return Vec::new();
         }
         let data = self.data;
@@ -119,7 +124,7 @@ impl ByteBuffer {
     /// The pointer must not be freed twice.
     /// The allocator must be the same one that allocated the buffer.
     pub unsafe fn free(&mut self) {
-        if !self.data.is_null() {
+        if !self.data.is_null() && self.len <= self.capacity {
             // Zeroize before freeing
             let slice = slice::from_raw_parts_mut(self.data, self.len);
             slice.zeroize();
@@ -146,6 +151,45 @@ fn set_last_error(msg: &str) {
 
 /// Maximum allowed password length (4 KiB)
 const MAX_PASSWORD_LEN: usize = 4096;
+
+/// Hard cap for any caller-supplied input slice crossing the FFI boundary.
+/// Prevents a bogus huge length from causing out-of-bounds reads or
+/// multi-gigabyte allocations inside the core.
+pub(crate) const MAX_FFI_INPUT: usize = 16 * 1024 * 1024;
+
+/// Build a shared slice from a raw pointer only after validating:
+/// non-null (when len > 0), len ≤ cap, and pointer+len does not overflow
+/// isize::MAX. Returns None on any violation (caller maps to
+/// `SibnaResult::InvalidArgument`). This is the ONLY way FFI entry points
+/// in this module may materialize caller slices.
+pub(crate) unsafe fn ffi_slice<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    if ptr.is_null() || len > MAX_FFI_INPUT {
+        return None;
+    }
+    let end = (ptr as usize).checked_add(len)?;
+    if end > isize::MAX as usize {
+        return None;
+    }
+    Some(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+/// Mutable variant of [`ffi_slice`] for caller-supplied output buffers.
+pub(crate) unsafe fn ffi_slice_mut<'a>(ptr: *mut u8, len: usize) -> Option<&'a mut [u8]> {
+    if len == 0 {
+        return Some(&mut []);
+    }
+    if ptr.is_null() || len > MAX_FFI_INPUT {
+        return None;
+    }
+    let end = (ptr as usize).checked_add(len)?;
+    if end > isize::MAX as usize {
+        return None;
+    }
+    Some(unsafe { slice::from_raw_parts_mut(ptr, len) })
+}
 
 /// Create a new secure context
 ///
@@ -258,7 +302,7 @@ pub unsafe extern "C" fn sibna_context_set_device_link(
 /// # Returns
 /// `SibnaResult::Ok` on success
 #[no_mangle]
-pub extern "C" fn sibna_version(version: *mut c_char, version_len: usize) -> SibnaResult {
+pub unsafe extern "C" fn sibna_version(version: *mut c_char, version_len: usize) -> SibnaResult {
     if version.is_null() {
         set_last_error("version buffer is null");
         return SibnaResult::InvalidArgument;
@@ -304,7 +348,27 @@ pub extern "C" fn sibna_version(version: *mut c_char, version_len: usize) -> Sib
 /// # Returns
 /// `SibnaResult::Ok` on success
 #[no_mangle]
-pub extern "C" fn sibna_encrypt(
+pub unsafe extern "C" fn sibna_encrypt(
+    key: *const u8,
+    plaintext: *const u8,
+    plaintext_len: usize,
+    associated_data: *const u8,
+    ad_len: usize,
+    ciphertext: *mut ByteBuffer,
+) -> SibnaResult {
+    // Panic containment: never unwind across the C ABI.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        sibna_encrypt_inner(key, plaintext, plaintext_len, associated_data, ad_len, ciphertext)
+    })) {
+        Ok(r) => r,
+        Err(_) => {
+            set_last_error("internal panic caught at FFI boundary");
+            SibnaResult::InternalError
+        }
+    }
+}
+
+unsafe fn sibna_encrypt_inner(
     key: *const u8,
     plaintext: *const u8,
     plaintext_len: usize,
@@ -317,26 +381,26 @@ pub extern "C" fn sibna_encrypt(
         return SibnaResult::InvalidArgument;
     }
 
-    let key_slice = unsafe {
-        // SECURITY FIX: Validate pointer alignment and overflow before slice::from_raw_parts
-        if (key as usize) % core::mem::align_of::<u8>() != 0 {
-            set_last_error("Key pointer is not aligned");
+    let key_slice = match unsafe { ffi_slice(key, KEY_LENGTH) } {
+        Some(s) => s,
+        None => {
+            set_last_error("Invalid key pointer/length");
             return SibnaResult::InvalidArgument;
         }
-        slice::from_raw_parts(key, KEY_LENGTH)
     };
-    let plaintext_slice = unsafe {
-        // SECURITY FIX: Validate pointer alignment and overflow before slice::from_raw_parts
-        if (plaintext as usize) % core::mem::align_of::<u8>() != 0 {
-            set_last_error("Plaintext pointer is not aligned");
+    let plaintext_slice = match unsafe { ffi_slice(plaintext, plaintext_len) } {
+        Some(s) => s,
+        None => {
+            set_last_error("Invalid plaintext pointer/length");
             return SibnaResult::InvalidArgument;
         }
-        slice::from_raw_parts(plaintext, plaintext_len)
     };
-    let ad_slice = if associated_data.is_null() {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(associated_data, ad_len) }
+    let ad_slice = match unsafe { ffi_slice(associated_data, ad_len) } {
+        Some(s) => s,
+        None => {
+            set_last_error("Invalid associated_data pointer/length");
+            return SibnaResult::InvalidArgument;
+        }
     };
 
     let handler = match CryptoHandler::new(key_slice) {
@@ -374,7 +438,27 @@ pub extern "C" fn sibna_encrypt(
 /// # Returns
 /// `SibnaResult::Ok` on success
 #[no_mangle]
-pub extern "C" fn sibna_decrypt(
+pub unsafe extern "C" fn sibna_decrypt(
+    key: *const u8,
+    ciphertext: *const u8,
+    ciphertext_len: usize,
+    associated_data: *const u8,
+    ad_len: usize,
+    plaintext: *mut ByteBuffer,
+) -> SibnaResult {
+    // Panic containment: never unwind across the C ABI.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        sibna_decrypt_inner(key, ciphertext, ciphertext_len, associated_data, ad_len, plaintext)
+    })) {
+        Ok(r) => r,
+        Err(_) => {
+            set_last_error("internal panic caught at FFI boundary");
+            SibnaResult::InternalError
+        }
+    }
+}
+
+unsafe fn sibna_decrypt_inner(
     key: *const u8,
     ciphertext: *const u8,
     ciphertext_len: usize,
@@ -387,12 +471,26 @@ pub extern "C" fn sibna_decrypt(
         return SibnaResult::InvalidArgument;
     }
 
-    let key_slice = unsafe { slice::from_raw_parts(key, KEY_LENGTH) };
-    let ciphertext_slice = unsafe { slice::from_raw_parts(ciphertext, ciphertext_len) };
-    let ad_slice = if associated_data.is_null() {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(associated_data, ad_len) }
+    let key_slice = match unsafe { ffi_slice(key, KEY_LENGTH) } {
+        Some(s) => s,
+        None => {
+            set_last_error("Invalid key pointer/length");
+            return SibnaResult::InvalidArgument;
+        }
+    };
+    let ciphertext_slice = match unsafe { ffi_slice(ciphertext, ciphertext_len) } {
+        Some(s) => s,
+        None => {
+            set_last_error("Invalid ciphertext pointer/length");
+            return SibnaResult::InvalidArgument;
+        }
+    };
+    let ad_slice = match unsafe { ffi_slice(associated_data, ad_len) } {
+        Some(s) => s,
+        None => {
+            set_last_error("Invalid associated_data pointer/length");
+            return SibnaResult::InvalidArgument;
+        }
     };
 
     let handler = match CryptoHandler::new(key_slice) {
@@ -430,7 +528,7 @@ pub extern "C" fn sibna_decrypt(
 /// # Returns
 /// `SibnaResult::Ok` on success
 #[no_mangle]
-pub extern "C" fn sibna_random_bytes(len: usize, output: *mut u8) -> SibnaResult {
+pub unsafe extern "C" fn sibna_random_bytes(len: usize, output: *mut u8) -> SibnaResult {
     if output.is_null() {
         set_last_error("output buffer is null");
         return SibnaResult::InvalidArgument;
@@ -449,7 +547,10 @@ pub extern "C" fn sibna_random_bytes(len: usize, output: *mut u8) -> SibnaResult
         }
     };
 
-    let output_slice = unsafe { slice::from_raw_parts_mut(output, len) };
+    let output_slice = match unsafe { ffi_slice_mut(output, len) } {
+        Some(s) => s,
+        None => return SibnaResult::InvalidArgument,
+    };
     rng.fill_bytes(output_slice);
 
     SibnaResult::Ok
@@ -463,7 +564,7 @@ pub extern "C" fn sibna_random_bytes(len: usize, output: *mut u8) -> SibnaResult
 /// # Returns
 /// `SibnaResult::Ok` on success
 #[no_mangle]
-pub extern "C" fn sibna_generate_key(key: *mut u8) -> SibnaResult {
+pub unsafe extern "C" fn sibna_generate_key(key: *mut u8) -> SibnaResult {
     if key.is_null() {
         set_last_error("key buffer is null");
         return SibnaResult::InvalidArgument;
@@ -477,7 +578,10 @@ pub extern "C" fn sibna_generate_key(key: *mut u8) -> SibnaResult {
         }
     };
 
-    let key_slice = unsafe { slice::from_raw_parts_mut(key, KEY_LENGTH) };
+    let key_slice = match unsafe { ffi_slice_mut(key, KEY_LENGTH) } {
+        Some(s) => s,
+        None => return SibnaResult::InvalidArgument,
+    };
     rng.fill_bytes(key_slice);
 
     SibnaResult::Ok
@@ -488,7 +592,7 @@ pub extern "C" fn sibna_generate_key(key: *mut u8) -> SibnaResult {
 /// # Arguments
 /// * `buffer` - Buffer to free
 #[no_mangle]
-pub extern "C" fn sibna_free_buffer(buffer: *mut ByteBuffer) {
+pub unsafe extern "C" fn sibna_free_buffer(buffer: *mut ByteBuffer) {
     if !buffer.is_null() {
         unsafe {
             (*buffer).free();
@@ -505,7 +609,7 @@ pub extern "C" fn sibna_free_buffer(buffer: *mut ByteBuffer) {
 /// # Returns
 /// `SibnaResult::Ok` on success
 #[no_mangle]
-pub extern "C" fn sibna_last_error(buffer: *mut c_char, buffer_len: usize) -> SibnaResult {
+pub unsafe extern "C" fn sibna_last_error(buffer: *mut c_char, buffer_len: usize) -> SibnaResult {
     let error_msg_owned = LAST_ERROR.with(|e| {
         let s = e.borrow();
         if s.is_empty() {
@@ -542,7 +646,7 @@ pub extern "C" fn sibna_last_error(buffer: *mut c_char, buffer_len: usize) -> Si
 /// # Returns
 /// `SibnaResult::Ok` on success
 #[no_mangle]
-pub extern "C" fn sibna_session_create(
+pub unsafe extern "C" fn sibna_session_create(
     context: *mut SibnaContext,
     peer_id: *const u8,
     peer_id_len: usize,
@@ -553,8 +657,15 @@ pub extern "C" fn sibna_session_create(
         return SibnaResult::InvalidArgument;
     }
 
+    if peer_id_len == 0 || peer_id_len > 256 {
+        set_last_error("Invalid peer_id length");
+        return SibnaResult::InvalidArgument;
+    }
     let ctx = unsafe { &mut *(context as *mut crate::SecureContext) };
-    let peer_id_slice = unsafe { slice::from_raw_parts(peer_id, peer_id_len) };
+    let peer_id_slice = match unsafe { ffi_slice(peer_id, peer_id_len) } {
+        Some(s) => s,
+        None => return SibnaResult::InvalidArgument,
+    };
 
     match ctx.create_session(peer_id_slice) {
         Ok(handle) => {
@@ -573,7 +684,7 @@ pub extern "C" fn sibna_session_create(
 /// # Arguments
 /// * `session` - Session handle to destroy
 #[no_mangle]
-pub extern "C" fn sibna_session_destroy(session: *mut SibnaSession) {
+pub unsafe extern "C" fn sibna_session_destroy(session: *mut SibnaSession) {
     if !session.is_null() {
         unsafe {
             let _ = Box::from_raw(session as *mut crate::SessionHandle);
@@ -614,7 +725,7 @@ fn map_error(error: ProtocolError) -> SibnaResult {
 /// # Returns
 /// `SibnaResult::Ok` on success
 #[no_mangle]
-pub extern "C" fn sibna_generate_identity(
+pub unsafe extern "C" fn sibna_generate_identity(
     context: *mut SibnaContext,
     ed25519_pub_out: *mut u8,
     x25519_pub_out: *mut u8,
@@ -646,7 +757,7 @@ pub extern "C" fn sibna_generate_identity(
 /// # Returns
 /// `SibnaResult::Ok` on success, `SibnaResult::KeyNotFound` if no identity or signed prekey.
 #[no_mangle]
-pub extern "C" fn sibna_generate_prekey_bundle(
+pub unsafe extern "C" fn sibna_generate_prekey_bundle(
     context: *mut SibnaContext,
     bundle_out: *mut ByteBuffer,
 ) -> SibnaResult {
@@ -680,7 +791,7 @@ pub extern "C" fn sibna_generate_prekey_bundle(
 /// # Returns
 /// `SibnaResult::Ok` on success
 #[no_mangle]
-pub extern "C" fn sibna_perform_handshake(
+pub unsafe extern "C" fn sibna_perform_handshake(
     context: *mut SibnaContext,
     bundle_bytes: *const u8,
     bundle_len: usize,
@@ -699,8 +810,14 @@ pub extern "C" fn sibna_perform_handshake(
     }
 
     let ctx = unsafe { &mut *(context as *mut crate::SecureContext) };
-    let bundle_slice = unsafe { slice::from_raw_parts(bundle_bytes, bundle_len) };
-    let peer_id_slice = unsafe { slice::from_raw_parts(peer_id, peer_id_len) };
+    let bundle_slice = match unsafe { ffi_slice(bundle_bytes, bundle_len) } {
+        Some(s) => s,
+        None => return SibnaResult::InvalidArgument,
+    };
+    let peer_id_slice = match unsafe { ffi_slice(peer_id, peer_id_len) } {
+        Some(s) => s,
+        None => return SibnaResult::InvalidArgument,
+    };
 
     let bundle = match crate::handshake::PreKeyBundle::from_bytes(bundle_slice) {
         Ok(b) => b,
@@ -752,7 +869,29 @@ pub extern "C" fn sibna_perform_handshake(
 /// # Returns
 /// `SibnaResult::Ok` on success
 #[no_mangle]
-pub extern "C" fn sibna_session_encrypt(
+pub unsafe extern "C" fn sibna_session_encrypt(
+    context: *mut SibnaContext,
+    session_id: *const u8,
+    session_id_len: usize,
+    plaintext: *const u8,
+    plaintext_len: usize,
+    associated_data: *const u8,
+    ad_len: usize,
+    ciphertext_out: *mut ByteBuffer,
+) -> SibnaResult {
+    // Panic containment: never unwind across the C ABI.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        sibna_session_encrypt_inner(context, session_id, session_id_len, plaintext, plaintext_len, associated_data, ad_len, ciphertext_out)
+    })) {
+        Ok(r) => r,
+        Err(_) => {
+            set_last_error("internal panic caught at FFI boundary");
+            SibnaResult::InternalError
+        }
+    }
+}
+
+unsafe fn sibna_session_encrypt_inner(
     context: *mut SibnaContext,
     session_id: *const u8,
     session_id_len: usize,
@@ -776,13 +915,26 @@ pub extern "C" fn sibna_session_encrypt(
         return SibnaResult::InvalidArgument;
     }
 
+    if plaintext_len > 10 * 1024 * 1024 {
+        set_last_error("Plaintext too large");
+        return SibnaResult::InvalidArgument;
+    }
     let ctx = unsafe { &mut *(context as *mut crate::SecureContext) };
-    let session_id_slice = unsafe { slice::from_raw_parts(session_id, session_id_len) };
-    let plaintext_slice = unsafe { slice::from_raw_parts(plaintext, plaintext_len) };
+    let session_id_slice = match unsafe { ffi_slice(session_id, session_id_len) } {
+        Some(s) => s,
+        None => return SibnaResult::InvalidArgument,
+    };
+    let plaintext_slice = match unsafe { ffi_slice(plaintext, plaintext_len) } {
+        Some(s) => s,
+        None => return SibnaResult::InvalidArgument,
+    };
     let ad_slice: Option<&[u8]> = if associated_data.is_null() || ad_len == 0 {
         None
     } else {
-        Some(unsafe { slice::from_raw_parts(associated_data, ad_len) })
+        match unsafe { ffi_slice(associated_data, ad_len) } {
+            Some(s) => Some(s),
+            None => return SibnaResult::InvalidArgument,
+        }
     };
 
     match ctx.encrypt_message(session_id_slice, plaintext_slice, ad_slice) {
@@ -802,7 +954,29 @@ pub extern "C" fn sibna_session_encrypt(
 /// `SibnaResult::Ok` on success, `SibnaResult::AuthenticationFailed` on tampered data,
 /// `SibnaResult::SessionNotFound` if the session does not exist.
 #[no_mangle]
-pub extern "C" fn sibna_session_decrypt(
+pub unsafe extern "C" fn sibna_session_decrypt(
+    context: *mut SibnaContext,
+    session_id: *const u8,
+    session_id_len: usize,
+    ciphertext: *const u8,
+    ciphertext_len: usize,
+    associated_data: *const u8,
+    ad_len: usize,
+    plaintext_out: *mut ByteBuffer,
+) -> SibnaResult {
+    // Panic containment: never unwind across the C ABI.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        sibna_session_decrypt_inner(context, session_id, session_id_len, ciphertext, ciphertext_len, associated_data, ad_len, plaintext_out)
+    })) {
+        Ok(r) => r,
+        Err(_) => {
+            set_last_error("internal panic caught at FFI boundary");
+            SibnaResult::InternalError
+        }
+    }
+}
+
+unsafe fn sibna_session_decrypt_inner(
     context: *mut SibnaContext,
     session_id: *const u8,
     session_id_len: usize,
@@ -826,13 +1000,26 @@ pub extern "C" fn sibna_session_decrypt(
         return SibnaResult::InvalidCiphertext;
     }
 
+    if ciphertext_len > 10 * 1024 * 1024 + 4096 {
+        set_last_error("Ciphertext too large");
+        return SibnaResult::InvalidArgument;
+    }
     let ctx = unsafe { &mut *(context as *mut crate::SecureContext) };
-    let session_id_slice = unsafe { slice::from_raw_parts(session_id, session_id_len) };
-    let ciphertext_slice = unsafe { slice::from_raw_parts(ciphertext, ciphertext_len) };
+    let session_id_slice = match unsafe { ffi_slice(session_id, session_id_len) } {
+        Some(s) => s,
+        None => return SibnaResult::InvalidArgument,
+    };
+    let ciphertext_slice = match unsafe { ffi_slice(ciphertext, ciphertext_len) } {
+        Some(s) => s,
+        None => return SibnaResult::InvalidArgument,
+    };
     let ad_slice: Option<&[u8]> = if associated_data.is_null() || ad_len == 0 {
         None
     } else {
-        Some(unsafe { slice::from_raw_parts(associated_data, ad_len) })
+        match unsafe { ffi_slice(associated_data, ad_len) } {
+            Some(s) => Some(s),
+            None => return SibnaResult::InvalidArgument,
+        }
     };
 
     match ctx.decrypt_message(session_id_slice, ciphertext_slice, ad_slice) {
@@ -850,7 +1037,7 @@ pub extern "C" fn sibna_session_decrypt(
 ///
 /// `signature_out` must point to a 64-byte buffer.
 #[no_mangle]
-pub extern "C" fn sibna_identity_sign(
+pub unsafe extern "C" fn sibna_identity_sign(
     context: *mut SibnaContext,
     data: *const u8,
     data_len: usize,
@@ -866,7 +1053,10 @@ pub extern "C" fn sibna_identity_sign(
     }
 
     let ctx = unsafe { &*(context as *const crate::SecureContext) };
-    let data_slice = unsafe { slice::from_raw_parts(data, data_len) };
+    let data_slice = match unsafe { ffi_slice(data, data_len) } {
+        Some(s) => s,
+        None => return SibnaResult::InvalidArgument,
+    };
 
     let keypair = match ctx.get_identity() {
         Ok(kp) => kp,
@@ -891,7 +1081,7 @@ pub extern "C" fn sibna_identity_sign(
 ///
 /// Returns `SibnaResult::Ok` if valid, `SibnaResult::AuthenticationFailed` if not.
 #[no_mangle]
-pub extern "C" fn sibna_identity_verify(
+pub unsafe extern "C" fn sibna_identity_verify(
     ed25519_pub: *const u8,
     data: *const u8,
     data_len: usize,
@@ -902,9 +1092,18 @@ pub extern "C" fn sibna_identity_verify(
         return SibnaResult::InvalidArgument;
     }
 
-    let pub_bytes = unsafe { slice::from_raw_parts(ed25519_pub, 32) };
-    let data_slice = unsafe { slice::from_raw_parts(data, data_len) };
-    let sig_bytes = unsafe { slice::from_raw_parts(signature, 64) };
+    let pub_bytes = match unsafe { ffi_slice(ed25519_pub, 32) } {
+        Some(s) => s,
+        None => return SibnaResult::InvalidArgument,
+    };
+    let data_slice = match unsafe { ffi_slice(data, data_len) } {
+        Some(s) => s,
+        None => return SibnaResult::InvalidArgument,
+    };
+    let sig_bytes = match unsafe { ffi_slice(signature, 64) } {
+        Some(s) => s,
+        None => return SibnaResult::InvalidArgument,
+    };
 
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
@@ -942,11 +1141,11 @@ pub extern "C" fn sibna_identity_verify(
 /// Currently a no-op because identity state is owned by the context.
 /// Provided for API symmetry with future handle-based identity APIs.
 #[no_mangle]
-pub extern "C" fn sibna_identity_destroy(_context: *mut SibnaContext) {}
+pub unsafe extern "C" fn sibna_identity_destroy(_context: *mut SibnaContext) {}
 
 /// Create a group session with the given 32-byte `group_id`.
 #[no_mangle]
-pub extern "C" fn sibna_group_create(
+pub unsafe extern "C" fn sibna_group_create(
     context: *mut SibnaContext,
     group_id: *const u8,
     group_id_len: usize,
@@ -973,7 +1172,7 @@ pub extern "C" fn sibna_group_create(
 
 /// Remove a group session from the context.
 #[no_mangle]
-pub extern "C" fn sibna_group_destroy(
+pub unsafe extern "C" fn sibna_group_destroy(
     context: *mut SibnaContext,
     group_id: *const u8,
     group_id_len: usize,
@@ -1016,7 +1215,7 @@ mod tests {
     #[test]
     fn test_generate_key() {
         let mut key = [0u8; 32];
-        let result = sibna_generate_key(key.as_mut_ptr());
+        let result = unsafe { sibna_generate_key(key.as_mut_ptr()) };
 
         assert_eq!(result, SibnaResult::Ok);
         assert!(!key.iter().all(|&b| b == 0));
@@ -1031,27 +1230,31 @@ mod tests {
         let plaintext = b"Hello, World!";
         let mut ciphertext = ByteBuffer::empty();
 
-        let result = sibna_encrypt(
-            key.as_ptr(),
-            plaintext.as_ptr(),
-            plaintext.len(),
-            ptr::null(),
-            0,
-            &mut ciphertext,
-        );
+        let result = unsafe {
+            sibna_encrypt(
+                key.as_ptr(),
+                plaintext.as_ptr(),
+                plaintext.len(),
+                ptr::null(),
+                0,
+                &mut ciphertext,
+            )
+        };
 
         assert_eq!(result, SibnaResult::Ok);
         assert!(!ciphertext.data.is_null());
 
         let mut decrypted = ByteBuffer::empty();
-        let result = sibna_decrypt(
-            key.as_ptr(),
-            ciphertext.data,
-            ciphertext.len,
-            ptr::null(),
-            0,
-            &mut decrypted,
-        );
+        let result = unsafe {
+            sibna_decrypt(
+                key.as_ptr(),
+                ciphertext.data,
+                ciphertext.len,
+                ptr::null(),
+                0,
+                &mut decrypted,
+            )
+        };
 
         assert_eq!(result, SibnaResult::Ok);
 
@@ -1066,12 +1269,57 @@ mod tests {
     }
 
     #[test]
+    fn test_ffi_rejects_null_and_oversized_inputs() {
+        // Null key/plaintext/output must be rejected, not dereferenced.
+        let mut out = ByteBuffer::empty();
+        assert_eq!(
+            unsafe { sibna_encrypt(ptr::null(), b"x".as_ptr(), 1, ptr::null(), 0, &mut out) },
+            SibnaResult::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sibna_decrypt(ptr::null(), b"x".as_ptr(), 1, ptr::null(), 0, &mut out) },
+            SibnaResult::InvalidArgument
+        );
+        // Oversized length (above the FFI cap) must be rejected before any
+        // slice is formed from the tiny real buffer.
+        let key = [0x42u8; 32];
+        let tiny = [0u8; 4];
+        assert_eq!(
+            unsafe {
+                sibna_encrypt(
+                    key.as_ptr(),
+                    tiny.as_ptr(),
+                    MAX_FFI_INPUT + 1,
+                    ptr::null(),
+                    0,
+                    &mut out
+                )
+            },
+            SibnaResult::InvalidArgument
+        );
+        // Destroy/free with null are safe no-ops.
+        unsafe {
+            sibna_context_destroy(ptr::null_mut());
+            sibna_session_destroy(ptr::null_mut());
+            sibna_free_buffer(ptr::null_mut());
+        }
+        assert_eq!(
+            unsafe { sibna_random_bytes(16, ptr::null_mut()) },
+            SibnaResult::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sibna_identity_verify(ptr::null(), b"data".as_ptr(), 4, ptr::null()) },
+            SibnaResult::InvalidArgument
+        );
+    }
+
+    #[test]
     fn test_random_bytes() {
         let mut buf1 = [0u8; 32];
         let mut buf2 = [0u8; 32];
 
-        sibna_random_bytes(32, buf1.as_mut_ptr());
-        sibna_random_bytes(32, buf2.as_mut_ptr());
+        unsafe { sibna_random_bytes(32, buf1.as_mut_ptr()) };
+        unsafe { sibna_random_bytes(32, buf2.as_mut_ptr()) };
 
         assert_ne!(buf1, buf2);
     }

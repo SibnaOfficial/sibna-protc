@@ -1,5 +1,5 @@
 """
-Sibna Protocol v3.0.1 — Relay transport client.
+Sibna Protocol v3.0.2 — Relay transport client.
 
 Unified synchronous HTTP + asynchronous WebSocket client for the Sibna relay
 server (`server/`). Matches the retained server API exactly:
@@ -23,9 +23,11 @@ silently disabled.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
+import random
 import struct
 import time
 import uuid
@@ -38,7 +40,12 @@ import ssl
 from . import constants as C
 from .crypto import Ed25519KeyPair
 from .envelope import make_signed_envelope, verify_signed_envelope
-from .errors import AuthError, CryptoError, NetworkError, SibnaError
+from .errors import AuthError, CryptoError, NetworkError, SibnaError, ValidationError
+
+# Domain separator for the relay auth challenge signature (audit F-10/M2):
+# the identity key signs this prefix + challenge bytes, never the raw
+# challenge, so signatures cannot be transplanted across contexts.
+AUTH_CHALLENGE_DOMAIN = b"SibnaAuthChallenge_v1\x00"
 
 
 class Identity:
@@ -73,11 +80,22 @@ class Identity:
         return self.sign(data).hex()
 
     def save(self, path: str) -> None:
+        """Persist the raw identity seed.
+
+        Written with O_EXCL-style restrictive creation (0600 from the
+        first instant — audit F-12: previously chmod ran AFTER a
+        world-readable write). WARNING: this is still a plaintext seed
+        file; prefer storing it inside ``SecureStorage``/OS keychain.
+        """
         directory = os.path.dirname(os.path.abspath(path))
         if directory:
             os.makedirs(directory, exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(self.private_key_bytes)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+        fd = os.open(path, flags, 0o600)
+        try:
+            os.write(fd, self.private_key_bytes)
+        finally:
+            os.close(fd)
         try:
             os.chmod(path, 0o600)
         except OSError:
@@ -86,7 +104,10 @@ class Identity:
     @classmethod
     def load(cls, path: str) -> "Identity":
         with open(path, "rb") as f:
-            return cls(private_key_bytes=f.read())
+            data = f.read(64)
+        if len(data) != 32:
+            raise ValidationError("Identity file must contain exactly 32 bytes")
+        return cls(private_key_bytes=data)
 
     def __repr__(self) -> str:
         return f"<Identity public_key={self.public_key_hex[:16]}...>"
@@ -145,7 +166,7 @@ class SibnaClient:
         challenge_hex = r.json()["challenge_hex"]
 
         challenge_bytes = bytes.fromhex(challenge_hex)
-        signature_hex = self.identity.sign_hex(challenge_bytes)
+        signature_hex = self.identity.sign_hex(AUTH_CHALLENGE_DOMAIN + challenge_bytes)
 
         r = self._session.post(
             f"{self.server}/v1/auth/prove",
@@ -167,27 +188,69 @@ class SibnaClient:
 
     # ── PreKeys ─────────────────────────────────────────────────────
 
+    def _auth_headers(self) -> Dict[str, str]:
+        if not self.jwt_token:
+            raise AuthError("Must authenticate first (no JWT token).")
+        return {"Authorization": f"Bearer {self.jwt_token}"}
+
     def upload_prekey(self, bundle_hex: str, is_last_resort: bool = False) -> None:
-        headers: Dict[str, str] = {}
-        if self.jwt_token:
-            headers["Authorization"] = f"Bearer {self.jwt_token}"
         r = self._session.post(
             f"{self.server}/v1/prekeys/upload",
             json={"bundle_hex": bundle_hex, "is_last_resort": is_last_resort},
-            headers=headers,
+            headers=self._auth_headers(),
             timeout=self.timeout,
         )
         self._check_response(r, "prekeys/upload")
 
     def fetch_prekeys(self, root_id_hex: str) -> List[str]:
-        headers: Dict[str, str] = {}
-        if self.jwt_token:
-            headers["Authorization"] = f"Bearer {self.jwt_token}"
+        from urllib.parse import quote
+
         r = self._session.get(
-            f"{self.server}/v1/prekeys/{root_id_hex}", headers=headers, timeout=self.timeout
+            f"{self.server}/v1/prekeys/{quote(root_id_hex, safe='')}",
+            headers=self._auth_headers(),
+            timeout=self.timeout,
         )
         self._check_response(r, "prekeys/fetch")
         return cast(List[str], r.json()["bundles_hex"])
+
+    # ── Storage Anchor (External Monotonic Counter) ──────────────────
+
+    def push_storage_anchor(self, device_id: int, sequence_number: int) -> None:
+        """Push the latest storage sequence number to the server anchor.
+
+        This provides an external freshness anchor for rollback protection.
+        Must be called after every successful local storage save.
+
+        Args:
+            device_id: Device ID (u64)
+            sequence_number: Monotonic sequence number
+        """
+        r = self._session.post(
+            f"{self.server}/v1/storage/anchor",
+            json={
+                "user_id": self.identity.public_key_hex,
+                "device_id": device_id,
+                "sequence_number": sequence_number,
+            },
+            headers=self._auth_headers(),
+            timeout=self.timeout,
+        )
+        self._check_response(r, "storage/anchor/push")
+
+    def fetch_storage_anchor(self, device_id: int) -> Optional[int]:
+        """Fetch the latest stored sequence number from the server anchor.
+
+        Returns None if no anchor exists yet.
+        """
+        r = self._session.get(
+            f"{self.server}/v1/storage/anchor",
+            headers=self._auth_headers(),
+            params={"device_id": device_id},
+            timeout=self.timeout,
+        )
+        self._check_response(r, "storage/anchor/fetch")
+        data = r.json()
+        return data.get("sequence_number")
 
     # ── Messages ────────────────────────────────────────────────────
 
@@ -198,21 +261,22 @@ class SibnaClient:
         sign: bool = True,
         compress: bool = False,
     ) -> int:
-        """Send a sealed envelope via REST (200 = live, 202 = queued offline)."""
-        if sign and self.identity:
-            body = make_signed_envelope(
-                self.identity, recipient_id, payload_hex, compressed=compress
-            )
-        else:
-            body = {
-                "recipient_id": recipient_id,
-                "payload_hex": payload_hex,
-                "compressed": compress,
-            }
+        """Send a sealed envelope via REST (200 = live, 202 = queued offline).
 
-        headers: Dict[str, str] = {}
-        if self.jwt_token:
-            headers["Authorization"] = f"Bearer {self.jwt_token}"
+        Signing and authentication are MANDATORY (audit F-11): the old
+        silent unsigned path let callers accidentally emit envelopes the
+        server rejects — or worse, believed authenticated. ``sign`` is
+        retained for API compatibility; ``sign=False`` now raises.
+        """
+        if not sign:
+            raise AuthError("Unsigned envelope sending is disabled (fail-closed)")
+        if not self.identity:
+            raise AuthError("No identity loaded — cannot sign envelope")
+        body = make_signed_envelope(
+            self.identity, recipient_id, payload_hex, compressed=compress
+        )
+
+        headers = self._auth_headers()
 
         r = self._session.post(
             f"{self.server}/v1/messages/send",
@@ -251,8 +315,10 @@ class SibnaClient:
         if r.status_code == 401:
             raise AuthError(f"Unauthorized on {endpoint}", 401)
         if r.status_code >= 400:
+            # Do not echo the server body into exceptions (audit F-15):
+            # relay-controlled text must not leak into logs/UI verbatim.
             raise NetworkError(
-                f"{endpoint} failed: HTTP {r.status_code} — {r.text[:200]}",
+                f"{endpoint} failed: HTTP {r.status_code}",
                 r.status_code,
             )
 
@@ -291,10 +357,13 @@ class AsyncSibnaClient:
             raise ValueError(f"pinned_cert path does not exist: {pinned_cert!r}")
 
     def _make_ssl_context(self) -> ssl.SSLContext:
-        ctx = ssl.create_default_context()
+        # Exclusive pinning (audit F-11): when a pin is configured the
+        # context trusts ONLY the pinned CA — create_default_context()
+        # + load_verify_locations previously ADDED the pin to the full
+        # system trust store (55 -> 151 CAs), which is not pinning.
         if self._pinned_cert:
-            ctx.load_verify_locations(cafile=self._pinned_cert)
-        return ctx
+            return ssl.create_default_context(cafile=self._pinned_cert)
+        return ssl.create_default_context()
 
     def generate_identity(self, private_key_bytes: Optional[bytes] = None) -> Identity:
         self.identity = Identity(private_key_bytes)
@@ -316,7 +385,9 @@ class AsyncSibnaClient:
                 data = await r.json()
                 challenge_hex = data["challenge_hex"]
 
-            signature_hex = self.identity.sign_hex(bytes.fromhex(challenge_hex))
+            signature_hex = self.identity.sign_hex(
+                AUTH_CHALLENGE_DOMAIN + bytes.fromhex(challenge_hex)
+            )
             async with session.post(
                 f"{self.server}/v1/auth/prove",
                 json={
@@ -346,9 +417,12 @@ class AsyncSibnaClient:
         ssl_ctx = self._make_ssl_context() if self.ws_server.startswith("wss://") else None
         connector = aiohttp.TCPConnector(ssl=ssl_ctx) if ssl_ctx else None
 
-        ws_url = f"{self.ws_server}/ws?token={self.jwt_token}"
+        ws_url = f"{self.ws_server}/ws"
+        # JWT travels in an Authorization header (never in the URL) so it is
+        # not leaked into access logs, Referer headers, or browser history.
+        ws_headers = {"Authorization": f"Bearer {self.jwt_token}"}
         async with aiohttp.ClientSession(connector=connector) as session:
-            async with session.ws_connect(ws_url) as ws:
+            async with session.ws_connect(ws_url, headers=ws_headers) as ws:
                 self._ws = ws
                 async for msg in ws:
                     if msg.type == aiohttp.WSMsgType.BINARY:
@@ -375,12 +449,77 @@ class AsyncSibnaClient:
                                 if self._on_message:
                                     await self._on_message(ws_msg)
                             elif msg_type == "webrtc":
-                                if self._on_message:
-                                    await self._on_message(ws_msg)
+                                # WebRTC signals carry no sender binding
+                                # that this client can verify — delivering
+                                # them as trusted app events was an
+                                # impersonation vector (audit F-11).
+                                # Fail closed: drop silently.
+                                pass
                         except Exception:
+                            # Malformed frames are dropped, never fatal
+                            # to the receive loop and never delivered.
                             pass
                     elif msg.type == aiohttp.WSMsgType.ERROR:
                         raise NetworkError(f"WebSocket error: {ws.exception()}")
+
+    async def push_storage_anchor(self, device_id: int, sequence_number: int) -> None:
+        """Push the latest storage sequence number to the server anchor.
+
+        This provides an external freshness anchor for rollback protection.
+        Must be called after every successful local storage save.
+
+        Args:
+            device_id: Device ID (u64)
+            sequence_number: Monotonic sequence number
+        """
+        if not self.jwt_token:
+            raise AuthError("Must authenticate first")
+        if not self.identity:
+            raise AuthError("No identity loaded")
+
+        import aiohttp
+        ssl_ctx = self._make_ssl_context() if self.server.startswith("https://") else None
+        connector = aiohttp.TCPConnector(ssl=ssl_ctx) if ssl_ctx else None
+        async with aiohttp.ClientSession(connector=connector) as session:
+            async with session.post(
+                f"{self.server}/v1/storage/anchor",
+                json={
+                    "user_id": self.identity.public_key_hex,
+                    "device_id": device_id,
+                    "sequence_number": sequence_number,
+                },
+                headers={"Authorization": f"Bearer {self.jwt_token}"},
+            ) as r:
+                if r.status == 401:
+                    raise AuthError("Unauthorized")
+                if r.status >= 400:
+                    raise NetworkError(f"Push anchor failed: {r.status}")
+
+    async def fetch_storage_anchor(self, device_id: int) -> Optional[int]:
+        """Fetch the latest stored sequence number from the server anchor.
+
+        Returns None if no anchor exists yet.
+        """
+        if not self.jwt_token:
+            raise AuthError("Must authenticate first")
+        if not self.identity:
+            raise AuthError("No identity loaded")
+
+        import aiohttp
+        ssl_ctx = self._make_ssl_context() if self.server.startswith("https://") else None
+        connector = aiohttp.TCPConnector(ssl=ssl_ctx) if ssl_ctx else None
+        async with aiohttp.ClientSession(connector=connector) as session:
+            async with session.get(
+                f"{self.server}/v1/storage/anchor",
+                headers={"Authorization": f"Bearer {self.jwt_token}"},
+                params={"device_id": device_id},
+            ) as r:
+                if r.status == 401:
+                    raise AuthError("Unauthorized")
+                if r.status >= 400:
+                    raise NetworkError(f"Fetch anchor failed: {r.status}")
+                data = await r.json()
+                return data.get("sequence_number")
 
     async def send(
         self,
@@ -391,20 +530,69 @@ class AsyncSibnaClient:
     ) -> None:
         if not self._ws:
             raise NetworkError("Not connected. Call connect() first.")
-        if sign and self.identity:
-            envelope = make_signed_envelope(
-                self.identity, recipient_id, payload_hex, compressed=compress
-            )
-        else:
-            envelope = {
-                "recipient_id": recipient_id,
-                "payload_hex": payload_hex,
-                "compressed": compress,
-                "message_id": str(uuid.uuid4()),
-                "timestamp": int(time.time()),
-            }
+        if not sign:
+            raise AuthError("Unsigned envelope sending is disabled (fail-closed)")
+        if not self.identity:
+            raise AuthError("No identity loaded — cannot sign envelope")
+        envelope = make_signed_envelope(
+            self.identity, recipient_id, payload_hex, compressed=compress
+        )
         ws_msg = {"type": "envelope", **envelope}
         await self._ws.send_bytes(json.dumps(ws_msg).encode())
+
+    async def send_dummy(self, recipient_id: Optional[str] = None) -> None:
+        """Send a cover traffic dummy envelope.
+
+        If `recipient_id` is None, a random 32-byte recipient ID is generated.
+        The dummy envelope has an empty payload and `is_dummy: true`.
+        """
+        if not self._ws:
+            raise NetworkError("Not connected. Call connect() first.")
+        if not self.identity:
+            raise AuthError("No identity loaded — cannot sign envelope")
+
+        import os
+        dummy_recipient = recipient_id or os.urandom(32).hex()
+        dummy_payload = ""  # Empty payload for dummy
+
+        envelope = make_signed_envelope(
+            self.identity, dummy_recipient, dummy_payload, compressed=False
+        )
+        envelope["is_dummy"] = True
+        ws_msg = {"type": "envelope", **envelope}
+        await self._ws.send_bytes(json.dumps(ws_msg).encode())
+
+    async def start_cover_traffic_loop(
+        self,
+        min_delay_sec: float = 5.0,
+        max_delay_sec: float = 30.0,
+        recipient_id: Optional[str] = None,
+    ) -> asyncio.Task:
+        """Start a background task that sends cover traffic at random intervals.
+
+        Args:
+            min_delay_sec: Minimum delay between dummy messages (seconds)
+            max_delay_sec: Maximum delay between dummy messages (seconds)
+            recipient_id: Optional fixed recipient; if None, random per message
+
+        Returns:
+            asyncio.Task that can be cancelled to stop the loop
+        """
+        async def loop():
+            import random
+            try:
+                while True:
+                    delay = random.uniform(min_delay_sec, max_delay_sec)
+                    await asyncio.sleep(delay)
+                    await self.send_dummy(recipient_id)
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                # Log but don't crash the loop
+                import logging
+                logging.getLogger(__name__).warning(f"Cover traffic loop error: {e}")
+
+        return asyncio.create_task(loop())
 
     async def close(self) -> None:
         if self._ws is not None:

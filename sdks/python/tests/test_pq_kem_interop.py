@@ -82,15 +82,19 @@ def _make_bob_bundle(pq_public_key_hex: str) -> PreKeyBundle:
     bob_id_x = X25519KeyPair.from_seed(BOB_IDENTITY_SK)
     bob_spk_x = X25519KeyPair.from_seed(BOB_SPK_SK)
     spk = bob_spk_x.public_key
-    return PreKeyBundle(
+    pq_pk = bytes.fromhex(pq_public_key_hex)
+    bundle = PreKeyBundle(
         identity_key=bob_ed.public_key,
         x25519_identity_key=bob_id_x.public_key,
         signed_prekey=spk,
         signed_prekey_signature=bob_ed.sign(b"SibnaSignedPreKey_v3" + spk),
         onetime_prekey=None,
         device_id=DEVICE_ID,
-        pq_public_key=bytes.fromhex(pq_public_key_hex),
+        pq_public_key=pq_pk,
+        pq_signed_prekey_signature=bob_ed.sign(pq_pk),
     )
+    bundle.bundle_signature = bob_ed.sign(bundle.signing_bytes())
+    return bundle
 
 
 @pytest.fixture(scope="module")

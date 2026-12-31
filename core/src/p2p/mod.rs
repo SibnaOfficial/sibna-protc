@@ -44,6 +44,8 @@ pub mod node;
 pub mod peer;
 #[cfg(feature = "p2p")]
 pub mod transport;
+#[cfg(feature = "p2p")]
+pub mod wire;
 
 #[cfg(feature = "p2p")]
 pub use discovery::{DiscoveredPeer, MdnsDiscovery};
@@ -53,6 +55,8 @@ pub use handshake::P2pHandshakeConfig;
 pub use node::P2pNode;
 #[cfg(feature = "p2p")]
 pub use peer::Peer;
+#[cfg(feature = "p2p")]
+pub use wire::{encode_frame, decode_frame, encode_msg, decode_msg, MSG_HELLO, MSG_BUNDLE, MSG_ENVELOPE, MSG_OK, MSG_ERROR, PROTOCOL_VERSION, MAX_FRAME_BYTES};
 
 use std::net::SocketAddr;
 

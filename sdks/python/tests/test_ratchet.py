@@ -43,7 +43,7 @@ ALICE_EPH_SK = bytes([0x65] * 32)
 
 
 def _make_bundle(identity_ed, identity_x, spk, opk=None):
-    return PreKeyBundle(
+    bundle = PreKeyBundle(
         identity_key=identity_ed.public_key,
         x25519_identity_key=identity_x.public_key,
         signed_prekey=spk.public_key,
@@ -51,6 +51,8 @@ def _make_bundle(identity_ed, identity_x, spk, opk=None):
         onetime_prekey=opk.public_key if opk else None,
         device_id=bytes(16),
     )
+    bundle.bundle_signature = identity_ed.sign(bundle.signing_bytes())
+    return bundle
 
 
 # ── Roundtrip both directions ──────────────────────────────────────────
@@ -300,6 +302,7 @@ def test_x3dh_shared_secret_matches_rust_fixture(interop_fixture):
         onetime_prekey=bob_opk.public_key,
         device_id=bytes(16),
     )
+    bundle.bundle_signature = bob_ed.sign(bundle.signing_bytes())
 
     from sibna.x3dh import x3dh_initiator
 
@@ -341,7 +344,9 @@ def test_pq_hybrid_x3dh_self_consistency():
         onetime_prekey=bob_opk.public_key,
         device_id=bytes(16),
         pq_public_key=pq_pk,
+        pq_signed_prekey_signature=bob_ed.sign(pq_pk),
     )
+    bundle.bundle_signature = bob_ed.sign(bundle.signing_bytes())
 
     # Initiator encapsulates internally; responder decapsulates with pq_sk.
     alice = Session()

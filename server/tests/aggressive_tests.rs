@@ -10,7 +10,9 @@ use sibna_server::run_server;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::time::Duration;
-use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::Message;
 
 #[derive(Serialize, Deserialize)]
 struct Claims {
@@ -71,7 +73,19 @@ fn build_canonical_payload(
     canonical
 }
 
+/// Serializes server startup across parallel tests.
+///
+/// `run_server` reads `SIBNA_JWT_SECRET` from the process-global
+/// environment at startup. Without serialization, a parallel test can
+/// overwrite the env var between `set_var` and the server reading it,
+/// so the server ends up with another test's secret and this test's
+/// mock JWTs fail with 401 (observed flake in
+/// `test_aggressive_queue_flood_stress`). Holding the lock until the
+/// health endpoint answers guarantees the secret was already read.
+static SPAWN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn spawn_test_server(jwt_secret: &str) -> SocketAddr {
+    let _spawn_guard = SPAWN_LOCK.lock().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     // Use the OS temp directory for the redb database so tests work
@@ -141,18 +155,18 @@ async fn spawn_test_server(jwt_secret: &str) -> SocketAddr {
 
 #[tokio::test]
 async fn test_aggressive_zombi_ws_flood() {
-    let secret = "test_aggressive_secret";
+    let secret = "test_aggressive_secret_0123456789abcdef";
     let addr = spawn_test_server(secret).await;
 
     let mut connections = Vec::new();
     for i in 0..50 {
         let id = format!("{:064x}", i);
         let token = create_mock_jwt(&id, secret);
-        let ws_url = format!("ws://{}/ws?token={}", addr, token);
-
-        if let Ok((ws_stream, _)) = connect_async(&ws_url).await {
-            connections.push(ws_stream);
-        }
+        let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
+        req.headers_mut()
+            .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        let (ws_stream, _) = connect_async(req).await.expect("ws connect");
+        connections.push(ws_stream);
     }
 
     println!(
@@ -173,7 +187,7 @@ async fn test_aggressive_zombi_ws_flood() {
 
 #[tokio::test]
 async fn test_aggressive_json_bomb_protection() {
-    let secret = "test_bomb_secret";
+    let secret = "test_bomb_secret_0123456789abcdef";
     let addr = spawn_test_server(secret).await;
     let client = Client::new();
     let url = format!("http://{}/v1/messages/send", addr);
@@ -207,7 +221,7 @@ async fn test_aggressive_json_bomb_protection() {
 
 #[tokio::test]
 async fn test_aggressive_queue_flood_stress() {
-    let secret = "test_queue_secret";
+    let secret = "test_queue_secret_0123456789abcdef";
     let addr = spawn_test_server(secret).await;
     let client = Client::new();
     let url = format!("http://{}/v1/messages/send", addr);
@@ -274,7 +288,7 @@ async fn test_aggressive_queue_flood_stress() {
 
 #[tokio::test]
 async fn test_aggressive_prekey_race_condition() {
-    let secret = "test_race_secret";
+    let secret = "test_race_secret_0123456789abcdef";
     let addr = spawn_test_server(secret).await;
     let client = Client::new();
     let url_upload = format!("http://{}/v1/prekeys/upload", addr);
@@ -323,7 +337,7 @@ async fn test_delayed_queue_delivery_and_ack() {
     // a message queued while the recipient is offline must be delivered when
     // the recipient reconnects, and an explicit ACK must remove it from the
     // queue so it is not redelivered after a reconnect.
-    let secret = "test_delayed_queue_secret";
+    let secret = "test_delayed_queue_secret_0123456789abcdef";
     let addr = spawn_test_server(secret).await;
     let client = Client::new();
     let url = format!("http://{}/v1/messages/send", addr);
@@ -376,8 +390,10 @@ async fn test_delayed_queue_delivery_and_ack() {
     );
 
     // Bob connects and receives the queued (delayed) message.
-    let ws_url = format!("ws://{}/ws?token={}", addr, bob_token);
-    let (mut ws, _) = connect_async(&ws_url).await.expect("Bob WS connect");
+    let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
+    req.headers_mut()
+        .insert("Authorization", format!("Bearer {bob_token}").parse().unwrap());
+    let (mut ws, _) = connect_async(req).await.expect("Bob WS connect");
 
     let mut received = None;
     for _ in 0..40 {
@@ -410,7 +426,10 @@ async fn test_delayed_queue_delivery_and_ack() {
 
     // Bob reconnects: the ACKed message must NOT be redelivered.
     drop(ws);
-    let (mut ws2, _) = connect_async(&ws_url).await.expect("Bob WS reconnect");
+    let mut req2 = format!("ws://{addr}/ws").into_client_request().unwrap();
+    req2.headers_mut()
+        .insert("Authorization", format!("Bearer {bob_token}").parse().unwrap());
+    let (mut ws2, _) = connect_async(req2).await.expect("Bob WS reconnect");
     let mut redelivered = false;
     for _ in 0..20 {
         if let Some(Ok(msg)) = ws2.next().await {
@@ -436,7 +455,7 @@ async fn test_delayed_queue_delivery_and_ack() {
 
 #[tokio::test]
 async fn test_inbox_fetch_rate_limit() {
-    let secret = "test_inbox_rate_secret";
+    let secret = "test_inbox_rate_secret_0123456789abcdef";
     let addr = spawn_test_server(secret).await;
     let client = Client::new();
     let url_send = format!("http://{}/v1/messages/send", addr);
@@ -524,7 +543,7 @@ async fn test_inbox_fetch_rate_limit() {
 
 #[tokio::test]
 async fn test_health_endpoint_version() {
-    let secret = "test_health_secret";
+    let secret = "test_health_secret_0123456789abcdef";
     let addr = spawn_test_server(secret).await;
     let client = Client::new();
 

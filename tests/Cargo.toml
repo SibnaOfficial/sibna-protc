@@ -16,8 +16,19 @@ path = "attack_tests.rs"
 name = "multi_device_tests"
 path = "multi_device_tests.rs"
 
+[[test]]
+name = "cover_traffic_tests"
+path = "cover_traffic_tests.rs"
+
+[[test]]
+name = "storage_anchor_tests"
+path = "storage_anchor_tests.rs"
+
 [dev-dependencies]
-sibna-core = { path = "../core" }
+sibna-core = { path = "../core", features = ["p2p"] }
+sibna-server = { path = "../server" }
+uuid = { version = "1.8", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
 rand_core  = { version = "0.6.4", features = ["getrandom"] }
 x25519-dalek = { workspace = true }
 reqwest = { version = "0.12", features = ["json", "blocking"] }
@@ -29,8 +40,11 @@ rand = "0.8"
 ed25519-dalek = { workspace = true }
 tracing-subscriber = { workspace = true }
 mdns-sd = { workspace = true }
+tempfile = "3.8"
+bincode = "1.3"
 
 [features]
-default = ["pqc", "p2p"]
+default = ["pqc", "p2p", "argon2"]
 p2p = ["sibna-core/p2p"]
 pqc = ["sibna-core/pqc"]
+argon2 = ["sibna-core/argon2"]

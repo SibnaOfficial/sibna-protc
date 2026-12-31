@@ -41,7 +41,7 @@ Test scenarios:
 The server binary must be built first:
     cd /path/to/sibna-protc
     cargo build -p sibna-server --bin sibna-server
-    SIBNA_JWT_SECRET=test-secret-0123456789abcdef ./target/debug/sibna-server
+    SIBNA_JWT_SECRET=test-secret-0123456789abcdef0123456789 ./target/debug/sibna-server
 """
 
 from __future__ import annotations
@@ -77,7 +77,7 @@ from sibna.crypto import ml_kem_768_keypair
 from sibna.envelope import make_signed_envelope, verify_signed_envelope
 from sibna.errors import AuthError, NetworkError
 
-JWT_SECRET = os.environ.get("SIBNA_JWT_SECRET", "test-secret-0123456789abcdef")
+JWT_SECRET = os.environ.get("SIBNA_JWT_SECRET", "test-secret-0123456789abcdef0123456789")
 
 # Deterministic test identities (NOT for production use)
 ALICE_SEED = bytes.fromhex("61" * 32)
@@ -153,6 +153,15 @@ def _start_server() -> subprocess.Popen:
     env["SIBNA_SERVER_URL"] = server_url
     # Server reads PORT from environment and binds to 0.0.0.0:PORT
     env["PORT"] = str(port)
+    # Isolated per-instance DB (audit follow-up): without this the server
+    # reuses ./sibna_server_db from the cwd, so dedup/prekey state leaks
+    # across runs and the replay test's fixed message_id collides with
+    # entries from a previous run (HTTP dedup now returns 409).
+    import tempfile
+
+    env["SIBNA_DB_PATH"] = os.path.join(
+        tempfile.mkdtemp(prefix="sibna_test_db_"), "server.redb"
+    )
 
     proc = subprocess.Popen(
         [str(server_bin)],
@@ -203,9 +212,17 @@ def _stop_server(proc: subprocess.Popen) -> None:
 
 
 def _make_client(server_url: str, seed: bytes) -> SibnaClient:
-    """Create and authenticate a client with deterministic identity."""
+    """Create and authenticate a client with deterministic identity.
+
+    The auth identity MUST be the HKDF-derived Ed25519 key
+    (``derive_identity_keys(seed)[0]``) — the same key used for the
+    PreKeyBundle identity — because the server now binds bundle uploads
+    to the JWT subject (audit H2). Using the raw seed directly would
+    produce a different Ed25519 keypair and uploads would be rejected.
+    """
     client = SibnaClient(server=server_url)
-    client.generate_identity(private_key_bytes=seed)
+    ed_keypair, _ = derive_identity_keys(seed)
+    client.generate_identity(private_key_bytes=ed_keypair.private_key)
     client.authenticate()
     return client
 
@@ -436,11 +453,14 @@ class TestFullFlowHTTP:
         # Build an envelope with a fixed message_id and send it twice
         from sibna.envelope import make_signed_envelope
 
+        import uuid as _uuid
+
+        replay_message_id = f"replay-test-{_uuid.uuid4().hex[:12]}"
         envelope1 = make_signed_envelope(
             alice.identity,
             recipient_id=bob.identity.public_key_hex,
             payload_hex=payload_hex,
-            message_id="replay-test-0001",
+            message_id=replay_message_id,
         )
 
         # First send via raw HTTP with the pre-built envelope
@@ -468,7 +488,7 @@ class TestFullFlowHTTP:
 
         # Bob's inbox should contain only one copy (server deduplicates)
         messages = bob.fetch_inbox()
-        matching = [m for m in messages if m.get("message_id") == "replay-test-0001"]
+        matching = [m for m in messages if m.get("message_id") == replay_message_id]
         assert len(matching) == 1, f"Expected 1 copy of replayed message, got {len(matching)}"
 
     def test_out_of_order_ratchet_messages(self):
@@ -612,13 +632,20 @@ class TestWebSocketFlow:
         ciphertext = alice_session.encrypt(plaintext, associated_data=b"websocket")
         payload_hex = ciphertext.hex()
 
-        # Create async clients with deterministic identities
+        # Create async clients with deterministic identities. These must
+        # be the same HKDF-derived Ed25519 keys as the sync clients
+        # above (``_make_client``), otherwise the WS recipient routing
+        # (keyed by JWT subject) will not match ``bob.identity``.
         alice_ws = AsyncSibnaClient(server=self.server_url)
-        alice_ws.generate_identity(private_key_bytes=ALICE_SEED)
+        alice_ws.generate_identity(
+            private_key_bytes=derive_identity_keys(ALICE_SEED)[0].private_key
+        )
         await alice_ws.authenticate()
 
         bob_ws = AsyncSibnaClient(server=self.server_url)
-        bob_ws.generate_identity(private_key_bytes=BOB_SEED)
+        bob_ws.generate_identity(
+            private_key_bytes=derive_identity_keys(BOB_SEED)[0].private_key
+        )
         await bob_ws.authenticate()
 
         # Bob's receive callback with deterministic synchronization

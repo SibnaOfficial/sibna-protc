@@ -452,7 +452,7 @@ impl DoubleRatchetSession {
         remote_dh: PublicKey,
     ) -> ProtocolResult<()> {
         state.previous_counter = state.sending_chain.as_ref().map(|c| c.index()).unwrap_or(0);
-        state.set_remote_dh(remote_dh);
+        state.set_remote_dh(remote_dh)?;
 
         let dh_local = state.dh_local.as_ref().ok_or(ProtocolError::InvalidState)?;
         let mut shared_secret = dh_local.diffie_hellman(&remote_dh);

@@ -1,0 +1,22 @@
+{
+  "version": "3.0.2",
+  "description": "Group key distribution test vectors for Rust↔Python interoperability",
+  "vectors": [
+    {
+      "name": "basic_distribution_vector_1",
+      "group_id": "a1b2c3d4e5f678901234567890abcdef1234567890abcdef1234567890abcdef",
+      "sender_identity_ed25519": "1111111111111111111111111111111111111111111111111111111111111111",
+      "sender_identity_x25519": "2222222222222222222222222222222222222222222222222222222222222222",
+      "sender_device_id": "3333333333333333",
+      "recipient_identity_ed25519": "4444444444444444444444444444444444444444444444444444444444444444",
+      "recipient_identity_x25519": "5555555555555555555555555555555555555555555555555555555555555555",
+      "recipient_device_id": "6666666666666666",
+      "sender_chain_key": "7777777777777777777777777777777777777777777777777777777777777777",
+      "sender_key_id": 1,
+      "sender_message_number": 0,
+      "ephemeral_x25519": "8888888888888888888888888888888888888888888888888888888888888888",
+      "expected_encrypted_key": "9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+      "expected_signature": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ]
+}

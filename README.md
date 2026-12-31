@@ -22,6 +22,9 @@ sender-key group messaging — with a relay server, a native Rust core, and the
 │   ├── kani/             #   Kani model-checking harnesses
 │   └── Cargo.toml
 ├── server/               # Axum-based relay server (REST + WebSocket)
+├── desktop_app/          # desktop application (PySide6, Material 3 dark,
+│                         #   professional SVG icons; depends entirely on
+│                         #   the Python SDK — see desktop_app/README.md)
 ├── sdks/
 │   └── python/           # sole official SDK (pure Python cryptography +
 │       │                 #   relay client, no FFI/native dependency)
@@ -112,24 +115,39 @@ pip install -e .           # or: pip install sibna  (when published)
 ```
 
 ```python
-from sibna import Session, PreKeyBundle
-from sibna.crypto import X25519KeyPair, Ed25519KeyPair, derive_identity_keys
+from sibna import Session, generate_peer_bundle
+from sibna.crypto import X25519KeyPair, derive_identity_keys
 import hashlib
 
-# --- Alice (initiator) ---
+# --- Identities ---
 alice_ed, alice_x = derive_identity_keys(hashlib.sha256(b"alice").digest())
 bob_ed, bob_x = derive_identity_keys(hashlib.sha256(b"bob").digest())
+
+# --- Bob publishes a fully signed prekey bundle ---
+# NOTE: bundles MUST be built with generate_peer_bundle(). The initiator
+# verifies the SPK signature, the whole-bundle signature, the device
+# binding, the PQ signature (when present) and the expiry BEFORE any DH;
+# hand-built bundles with unsigned fields are rejected.
 bob_spk = X25519KeyPair.generate()
-bundle = PreKeyBundle(
-    identity_key=bob_ed.public_key,
-    x25519_identity_key=bob_x.public_key,
-    signed_prekey=bob_spk.public_key,
-    signed_prekey_signature=bob_ed.sign(b"SibnaSignedPreKey_v3" + bob_spk.public_key),
+bundle = generate_peer_bundle(
+    identity_ed=bob_ed,
+    identity_x25519=bob_x,
+    signed_prekey=bob_spk,
+    onetime_prekey=None,
+    device_id_bytes=bytes(16),
+    root_identity_key=bob_ed.public_key,
 )
 
+# --- Alice (initiator), pinning Bob's identity out-of-band ---
 alice = Session()
 eph = X25519KeyPair.generate()
-alice.initiate_as_initiator(alice_x, eph, bundle)
+alice.initiate_as_initiator(
+    alice_x,
+    eph,
+    bundle,
+    expected_identity_key=bob_ed.public_key,
+    expected_x25519_identity_key=bob_x.public_key,
+)
 ct = alice.encrypt(b"Hello Bob")
 
 # --- Bob (responder) ---
@@ -201,9 +219,12 @@ audit tests.
   independently reviewed. Do not deploy in high-risk environments without an
   audit.
 - **Software-only key storage.** Forward secrecy holds at the protocol layer;
-  on-disk key material is protected by Argon2id + ChaCha20-Poly1305 (Rust core)
-  or Argon2id-equivalent HKDF key derivation (Python), but an attacker with
-  persistent filesystem access can recover past material.
+  on-disk key material is protected by Argon2id + ChaCha20-Poly1305 (Rust core;
+  Python password-derived storage keys use real Argon2id via `argon2-cffi`
+  and fail closed without it, while raw-key storage uses HKDF subkeys), but an
+  attacker with persistent filesystem access can recover past material.
+  Whole-file-pair rollback replay is only partially mitigated — see
+  `PROTOCOL_SPECIFICATION.md` §7.2.
 - **MITM protection** requires out-of-band Safety Number verification
   (Trust-On-First-Use applies until verified).
 - **No anonymity.** IP addresses, packet sizes, timing, and participant
@@ -211,8 +232,15 @@ audit tests.
   proxying is available in the Rust core P2P feature only; it is not bundled
   and does not protect against endpoint traffic analysis.
 - **Post-quantum protection** requires the `pqc` feature (enabled by default in
-  the Rust core) and the `pqcrypto` dependency in the Python SDK. X25519 alone
+  the Rust core) and the `pqcrypto` dependency in the Python SDK. In Python,
+  hybrid PQ is opt-in per handshake (`use_pq=True` on the initiator;
+  `require_pq=True` on the responder rejects silent downgrade). X25519 alone
   is broken by a sufficiently powerful quantum computer.
+- **Known divergences.** Rust↔Python interop is verified for the default
+  plaintext-header ratchet and signed envelopes; P2P handshake KDFs, group
+  key-distribution wire formats, and Rust encrypted-header mode still differ
+  between implementations. See `PROTOCOL_SPECIFICATION.md` §3.3, §6.2–6.3 and
+  `SECURITY_AUDIT_REPORT.md` §7.
 
 See [`SECURITY.md`](SECURITY.md) and [`THREAT_MODEL.md`](THREAT_MODEL.md) for
 the full adversarial model, mitigations, and residual risks.

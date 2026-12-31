@@ -1,4 +1,4 @@
-//! Relay Transport Architecture — SOCKS5/Tor Anonymity v3.0.1
+//! Relay Transport Architecture — SOCKS5/Tor Anonymity v3.0.2
 //!
 //! This module implements the `RelayClient`, the primary transport layer
 //! for communicating with a Sibna Server. It supports:

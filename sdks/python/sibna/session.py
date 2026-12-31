@@ -1,5 +1,5 @@
 """
-Sibna Protocol v3.0.1 — Session management.
+Sibna Protocol v3.0.2 — Session management.
 
 High-level session combining X3DH handshake with Double Ratchet encryption.
 Wire-compatible with the Rust core `DoubleRatchetSession`.
@@ -92,10 +92,16 @@ class Session:
         our_device_id: bytes = bytes(16),
         peer_device_id: bytes = bytes(16),
         use_pq: bool = False,
+        expected_identity_key: Optional[bytes] = None,
+        expected_x25519_identity_key: Optional[bytes] = None,
     ) -> bytes:
         """Perform X3DH as initiator and initialize the Double Ratchet.
 
         Returns the ephemeral public key (to send to the responder).
+
+        ``expected_identity_key`` pins the peer's Ed25519 identity
+        (out-of-band verified safety number) — the handshake aborts on
+        mismatch instead of silently trusting first use.
         """
         result = x3dh_initiator(
             identity_keypair=identity,
@@ -104,6 +110,8 @@ class Session:
             our_device_id=our_device_id,
             peer_device_id=peer_device_id,
             use_pq=use_pq,
+            expected_identity_key=expected_identity_key,
+            expected_x25519_identity_key=expected_x25519_identity_key,
         )
 
         self._ratchet = DoubleRatchet.from_shared_secret(
@@ -130,6 +138,7 @@ class Session:
         peer_device_id: bytes = bytes(16),
         our_pq_secret_key: Optional[bytes] = None,
         peer_pq_ciphertext: Optional[bytes] = None,
+        require_pq: bool = False,
     ) -> None:
         """Perform X3DH as responder and initialize the Double Ratchet."""
         result = x3dh_responder(
@@ -142,6 +151,7 @@ class Session:
             peer_device_id=peer_device_id,
             our_pq_secret_key=our_pq_secret_key,
             peer_pq_ciphertext=peer_pq_ciphertext,
+            require_pq=require_pq,
         )
 
         self._ratchet = DoubleRatchet.from_shared_secret(
@@ -191,12 +201,23 @@ class Session:
     # ── Serialization ──────────────────────────────────────────────────
 
     def export_state(self) -> dict[str, Any]:
-        """Export session state for persistence (does NOT include DH private scalar)."""
+        """Export session state for persistence (does NOT include DH private scalar).
+
+        WARNING: this dict contains root/chain/skipped keys — it is a
+        full session-compromise secret. Persist it ONLY inside encrypted
+        storage (``SecureStorage``) or an OS keychain, never plaintext
+        (audit F-12).
+
+        Skipped message keys and the peer identity are included (audit
+        F-14): dropping them made out-of-order delivery after a restart
+        undecryptable and silently lost the pinned peer.
+        """
         if self._ratchet is None:
             return {}
         r = self._ratchet
         return {
             "session_id": self._session_id,
+            "peer_id": self._peer_id.hex() if self._peer_id else None,
             "root_key": r.root_key.hex(),
             "dh_local_public": r.dh_local_public.hex() if r.dh_local_public else None,
             "dh_remote_public": r.dh_remote_public.hex() if r.dh_remote_public else None,
@@ -208,6 +229,10 @@ class Session:
             "messages_sent": r.messages_sent,
             "messages_received": r.messages_received,
             "role_is_initiator": self._role_is_initiator,
+            "skipped_keys": [
+                [dh_pub.hex(), int(num), mk.hex()]
+                for (dh_pub, num), mk in r.skipped_keys.items()
+            ],
         }
 
     @classmethod
@@ -220,38 +245,56 @@ class Session:
         state never exposes private key material.
         """
         s = cls(config=config)
-        s._ratchet = cls._ratchet_from_dict(state)
+        try:
+            s._ratchet = cls._ratchet_from_dict(state)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise CryptoError("Invalid exported session state") from exc
         s._session_id = state.get("session_id", str(uuid.uuid4()))
         s._established_at = time.time()
-        s._peer_id = None
+        peer_hex = state.get("peer_id")
+        s._peer_id = bytes.fromhex(peer_hex) if peer_hex else None
         s._role_is_initiator = state.get("role_is_initiator")
         return s
 
     @staticmethod
     def _ratchet_from_dict(state: dict[str, Any]) -> DoubleRatchet:
-        sending_chain = None
-        if state.get("sending_chain_key"):
-            sending_chain = ChainKey(
-                key=bytes.fromhex(state["sending_chain_key"]),
-                index=state.get("sending_chain_index", 0),
+        root_key = bytes.fromhex(state["root_key"])
+        if len(root_key) != C.KEY_LENGTH:
+            raise CryptoError("Invalid root_key length in session state")
+
+        def _chain(prefix: str):
+            key_hex = state.get(f"{prefix}_key")
+            if not key_hex:
+                return None
+            key = bytes.fromhex(key_hex)
+            if len(key) != C.KEY_LENGTH:
+                raise CryptoError(f"Invalid {prefix} length in session state")
+            return ChainKey(
+                key=key,
+                index=int(state.get(f"{prefix}_index", 0)),
                 max_messages=C.MAX_CHAIN_MESSAGES,
             )
-        receiving_chain = None
-        if state.get("receiving_chain_key"):
-            receiving_chain = ChainKey(
-                key=bytes.fromhex(state["receiving_chain_key"]),
-                index=state.get("receiving_chain_index", 0),
-                max_messages=C.MAX_CHAIN_MESSAGES,
-            )
-        return DoubleRatchet(
-            root_key=bytes.fromhex(state["root_key"]),
-            sending_chain=sending_chain,
-            receiving_chain=receiving_chain,
+
+        ratchet = DoubleRatchet(
+            root_key=root_key,
+            sending_chain=_chain("sending_chain"),
+            receiving_chain=_chain("receiving_chain"),
             dh_local_private=None,  # Never restore private scalar
             dh_local_public=bytes.fromhex(state["dh_local_public"]) if state.get("dh_local_public") else None,
             dh_remote_public=bytes.fromhex(state["dh_remote_public"]) if state.get("dh_remote_public") else None,
-            previous_counter=state.get("previous_counter", 0),
+            previous_counter=int(state.get("previous_counter", 0)),
         )
+        ratchet.messages_sent = int(state.get("messages_sent", 0))
+        ratchet.messages_received = int(state.get("messages_received", 0))
+        # Restore skipped keys (audit F-14) with strict validation.
+        for entry in state.get("skipped_keys") or []:
+            dh_pub_hex, num, mk_hex = entry
+            dh_pub = bytes.fromhex(dh_pub_hex)
+            mk = bytes.fromhex(mk_hex)
+            if len(dh_pub) != C.KEY_LENGTH or len(mk) != C.KEY_LENGTH:
+                raise CryptoError("Invalid skipped key entry in session state")
+            ratchet.skipped_keys[(dh_pub, int(num))] = mk
+        return ratchet
 
     def __repr__(self) -> str:
         peer_hex = self._peer_id[:16].hex() if self._peer_id else "None"

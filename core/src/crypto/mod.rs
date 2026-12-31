@@ -524,6 +524,40 @@ pub mod serde_helpers {
             Ok(RwLock::new(value))
         }
     }
+
+    /// Serde helper for Ed25519 signature (Option<[u8; 64]>)
+    pub mod ed25519_sig {
+        use super::*;
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+        pub fn serialize<S>(sig: &Option<[u8; 64]>, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            match sig {
+                Some(s) => serializer.serialize_some(&s[..]),
+                None => serializer.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<[u8; 64]>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            let opt: Option<Vec<u8>> = Option::deserialize(deserializer)?;
+            match opt {
+                Some(v) if v.len() == 64 => {
+                    let mut arr = [0u8; 64];
+                    arr.copy_from_slice(&v);
+                    Ok(Some(arr))
+                }
+                Some(_) => Err(serde::de::Error::custom(
+                    "Ed25519 signature must be 64 bytes",
+                )),
+                None => Ok(None),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

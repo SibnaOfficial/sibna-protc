@@ -23,19 +23,19 @@ that run in CI.
 
 | Capability | Module |
 |------------|--------|
-| Ed25519 / X25519 keypairs, low-order point rejection | `sibna.crypto` |
+| Ed25519 / X25519 keypairs, low-order + non-canonical point rejection, contributory-output check | `sibna.crypto` |
 | HKDF-SHA256, HMAC-SHA256, SHA-256, SHA-512 | `sibna.crypto` |
 | BLAKE3 transcript hash (mandatory) | `sibna.crypto` |
 | ChaCha20-Poly1305 AEAD | `sibna.crypto` |
 | ML-KEM-768 hybrid KEM (FIPS 203) | `sibna.crypto` |
-| X3DH initiator + responder, SPK signature verification | `sibna.x3dh` |
-| Double Ratchet sessions (Rust wire-compatible) | `sibna.ratchet`, `sibna.session` |
-| Sender-key groups, key distribution, signed group messages | `sibna.group` |
+| X3DH initiator + responder; SPK, whole-bundle, device and PQ signature verification + expiry + identity pinning before DH | `sibna.x3dh` |
+| Double Ratchet sessions (Rust wire-compatible in default plaintext-header mode) | `sibna.ratchet`, `sibna.session` |
+| Sender-key groups (v2 distribution binding), transactional decrypt | `sibna.group` |
 | Safety numbers (80 digits) | `sibna.safety_number` |
 | Length-prefix signed envelopes | `sibna.envelope` |
 | Block-aligned metadata-resistant padding | `sibna.padding` |
-| Encrypted storage with rollback protection | `sibna.storage` |
-| Relay HTTP + WebSocket client (JWT auth) | `sibna.client` |
+| Encrypted storage: Argon2id password keys (argon2-cffi, fail-closed), HKDF AEAD/MAC subkeys, salt authenticated, mandatory sequence number | `sibna.storage` |
+| Relay HTTP + WebSocket client (JWT auth; domain-separated challenge signature; signed envelopes mandatory — unsigned sending fails closed) | `sibna.client` |
 
 The SDK is **not** merely an envelope/transport layer: it implements the full
 cryptographic stack (X3DH, Double Ratchet, groups) and can be used standalone
@@ -46,7 +46,7 @@ without the Rust core or any relay server.
 ## Requirements
 
 - Python 3.9+
-- Mandatory: `cryptography`, `blake3`, `pqcrypto`, `requests`, `aiohttp`
+- Mandatory: `cryptography`, `blake3`, `pqcrypto`, `requests`, `aiohttp`, `argon2-cffi`
 - Optional (dev): `pytest`, `pytest-cov`, `pytest-asyncio`, `mypy`, `black`
 
 ## Installation
@@ -59,38 +59,49 @@ pip install -e ".[dev]"
 pip install sibna
 ```
 
-`pyproject.toml` declares `cryptography`, `blake3`, `pqcrypto`, `requests`, and
-`aiohttp` as mandatory dependencies. `requests`/`aiohttp` are required by the
-relay client (`sibna.client`); the cryptographic modules work with just
-`cryptography`, `blake3`, and `pqcrypto`.
+`pyproject.toml` declares `cryptography`, `blake3`, `pqcrypto`, `requests`,
+`aiohttp`, and `argon2-cffi` as mandatory dependencies. `requests`/`aiohttp` are
+required by the relay client (`sibna.client`); `argon2-cffi` backs
+password-derived storage keys in `sibna.storage` (without it, password key
+derivation fails closed — there is no weaker fallback).
 
 ## Quick start — end-to-end encrypted session
 
 ```python
-from sibna import Session, PreKeyBundle
+import hashlib
+
+from sibna import Session, generate_peer_bundle
 from sibna.crypto import (
     X25519KeyPair,
-    Ed25519KeyPair,
     derive_identity_keys,
 )
 
-# --- Bob publishes a prekey bundle ---
-bob_ed, bob_x = derive_identity_keys(b"bob-master-seed-32bytes!!")
+# --- Bob publishes a fully signed prekey bundle ---
+# Bundles MUST be built with generate_peer_bundle(): the initiator verifies
+# the SPK signature, whole-bundle signature, device binding, PQ signature
+# (when present) and expiry before any DH computation.
+bob_ed, bob_x = derive_identity_keys(hashlib.sha256(b"bob").digest())
 bob_spk = X25519KeyPair.generate()
-bundle = PreKeyBundle(
-    identity_key=bob_ed.public_key,
-    x25519_identity_key=bob_x.public_key,
-    signed_prekey=bob_spk.public_key,
-    signed_prekey_signature=bob_ed.sign(
-        b"SibnaSignedPreKey_v3" + bob_spk.public_key
-    ),
+bundle = generate_peer_bundle(
+    identity_ed=bob_ed,
+    identity_x25519=bob_x,
+    signed_prekey=bob_spk,
+    onetime_prekey=None,
+    device_id_bytes=bytes(16),
+    root_identity_key=bob_ed.public_key,
 )
 
-# --- Alice initiates ---
-alice_ed, alice_x = derive_identity_keys(b"alice-master-seed-32bytes!!")
+# --- Alice initiates, pinning Bob's identity out-of-band ---
+alice_ed, alice_x = derive_identity_keys(hashlib.sha256(b"alice").digest())
 alice = Session()
 eph = X25519KeyPair.generate()
-alice.initiate_as_initiator(alice_x, eph, bundle)
+alice.initiate_as_initiator(
+    alice_x,
+    eph,
+    bundle,
+    expected_identity_key=bob_ed.public_key,
+    expected_x25519_identity_key=bob_x.public_key,
+)
 ct = alice.encrypt(b"Hello Bob")
 
 # --- Bob responds ---
@@ -116,7 +127,7 @@ sdks/python/
 │   ├── crypto.py         # primitives (Ed25519, X25519, HKDF, HMAC, SHA,
 │   │                     #   BLAKE3, ChaCha20-Poly1305, ML-KEM-768)
 │   ├── padding.py        # block-aligned metadata-resistant padding
-│   ├── x3dh.py           # X3DH handshake (initiator/responder, SPK validation)
+│   ├── x3dh.py           # X3DH handshake (full bundle verification before DH)
 │   ├── ratchet.py        # Double Ratchet (Rust wire-compatible)
 │   ├── session.py        # Session (X3DH + Double Ratchet)
 │   ├── group.py          # sender-key groups
@@ -139,8 +150,11 @@ sdks/python/
 ### `sibna.x3dh` — handshake
 
 `PreKeyBundle`, `X3DHResult`, `x3dh_initiator`, `x3dh_responder`,
-`generate_peer_bundle`. The SPK signature is verified over
-`b"SibnaSignedPreKey_v3" ‖ SPK` before any DH computation (spec §2.2).
+`generate_peer_bundle`. Before any DH computation the initiator verifies:
+the SPK signature over `b"SibnaSignedPreKey_v3" ‖ SPK` (spec §2.2), the
+whole-bundle signature over `signing_bytes()`, the device binding, the PQ
+signature (when present), the bundle expiry, and optional out-of-band
+identity pinning (`expected_identity_key` / `expected_x25519_identity_key`).
 
 ### `sibna.ratchet` / `sibna.session` — sessions
 
@@ -152,8 +166,13 @@ AEAD associated data is `caller_AD ‖ header ‖ frame_header`.
 ### `sibna.group` — sender-key groups
 
 `SenderKey`, `SenderKeyMessage`, `GroupMessage`, `GroupSession`. Key
-distribution messages are Ed25519-signed and bind `group_id ‖ key_id ‖
-encrypted_key ‖ timestamp`.
+distribution messages are Ed25519-signed (v2) and bind `group_id`, sender and
+recipient public keys, the ephemeral public key, `key_id`,
+`sender_message_number`, `timestamp`, and the encrypted chain key
+(domain-separated by `SibnaGroupKeyDistribute_v2\x00`). Receiver-side decrypt
+is transactional: state commits only after AEAD success, replays are
+rejected, forward gaps are bounded (2000), and skipped keys are cached
+single-use.
 
 ### `sibna.safety_number` — verification
 
@@ -162,9 +181,11 @@ sorted lexicographically. `SafetyNumber.parse`, `verify`, `qr_data`.
 
 ### `sibna.envelope` — signed relay envelopes
 
-`make_signed_envelope`, `verify_signed_envelope`. Canonical payload:
-`u64_be(len)‖recipient_id ‖ u64_be(len)‖message_id ‖ u64_be(len)‖payload_hex`,
-signed over `SHA-512(canonical)`.
+`make_signed_envelope`, `verify_signed_envelope`. Canonical payload
+(length-prefixed, signed directly — not hashed):
+`u64_be(len)‖recipient_id ‖ u64_be(len)‖message_id ‖ u64_be(len)‖payload_hex ‖ u64_be(len)‖sender_id`.
+`timestamp`/`compressed` are transport metadata and are not authenticated
+(the server re-stamps `timestamp` on receipt).
 
 ### `sibna.padding` — padding
 
@@ -175,16 +196,22 @@ pad_len(2 LE)`, aligned to 1024-byte blocks with 0–7 randomized extra blocks
 
 ### `sibna.storage` — encrypted storage
 
-`SecureStorage` — ChaCha20-Poly1305-encrypted payload with an HMAC-authenticated
-manifest and rollback (sequence-number) protection.
+`SecureStorage` — ChaCha20-Poly1305-encrypted payload (JSON) with an
+HMAC-authenticated manifest and rollback (sequence-number) protection.
+Password-derived keys use Argon2id (`argon2-cffi`, fail-closed); AEAD and
+manifest MAC use separate HKDF subkeys; the salt is authenticated via AEAD
+associated data; `sequence_number` is required on save. Whole-file-pair
+rollback replay is a documented residual limitation (spec §7.2).
 
 ### `sibna.client` — relay client
 
 `Identity`, `SibnaClient` (sync HTTP), `AsyncSibnaClient` (WebSocket).
-Authentication is Ed25519 challenge-response → HS256 JWT; the JWT is sent via
-the WebSocket `?token=` query parameter matching the relay server. TLS
-certificate pinning is supported via `pinned_cert` and is never silently
-disabled.
+Authentication is Ed25519 challenge-response → HS256 JWT; the client signs
+`SibnaAuthChallenge_v1\x00 ‖ challenge`. The JWT is sent via the WebSocket
+`?token=` query parameter matching the relay server. Prekey upload/fetch and
+message sending require a prior `authenticate()`; unsigned envelope sending
+fails closed. TLS certificate pinning is supported via `pinned_cert` and is
+never silently disabled (a configured pin is exclusive).
 
 ---
 
@@ -213,8 +240,10 @@ python -m black --check sibna tests
 python -m mypy sibna
 ```
 
-The full suite (unit + protocol-conformance, including cross-implementation
-vectors against the Rust core) runs on every push and pull request in CI.
+The full suite (unit + protocol-conformance) runs on every push and pull
+request in CI. Cross-implementation Rust↔Python interop tests are marked
+`interop` and excluded from the default run (`-m "not interop"`); run them
+explicitly with a built Rust core/server when validating wire compatibility.
 
 ---
 
@@ -223,10 +252,13 @@ vectors against the Rust core) runs on every push and pull request in CI.
 - **BLAKE3 is mandatory** for X3DH transcript hashing. It is imported at
   module load time; if unavailable, the SDK fails loudly rather than silently
   substituting SHA-256.
-- **Signed prekeys are verified** (`b"SibnaSignedPreKey_v3" ‖ SPK`) before any
-  DH computation; invalid bundles are rejected.
-- **ML-KEM-768** is integrated into the X3DH handshake (default ON) and tested
-  for initiator/responder agreement.
+- **Signed prekeys and bundles are verified** (SPK signature, whole-bundle
+  signature, device binding, PQ signature, expiry) before any DH
+  computation; invalid or tampered bundles are rejected. Pin peer identities
+  out-of-band (`expected_identity_key`) — TOFU applies until verified.
+- **ML-KEM-768** hybrid is integrated into X3DH and tested for
+  initiator/responder agreement. In Python it is opt-in per handshake
+  (`use_pq=True` initiator; `require_pq=True` responder rejects downgrade).
 - **TLS certificate verification is never disabled.** Use `pinned_cert` for
   pinning; without it the client validates against the system trust store and
   warns.

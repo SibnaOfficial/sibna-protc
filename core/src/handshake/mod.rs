@@ -311,12 +311,18 @@ impl PreKeyBundle {
 
         #[cfg(feature = "pqc")]
         {
-            result.push(self.pq_signed_prekey.is_some() as u8);
+            // PQ section is present ONLY when a PQ key exists (presence byte
+            // 1 + pk + sig). Omitting it entirely for classical bundles must
+            // match the Python SDK's signing_bytes exactly — previously Rust
+            // always appended a 0 presence byte, so every classical Python
+            // bundle failed bundle-signature verification here. The parser
+            // above still accepts the legacy explicit-0 form.
             if let Some(ref pk) = self.pq_signed_prekey {
+                result.push(1);
                 result.extend_from_slice(pk);
-            }
-            if let Some(ref sig) = self.pq_signed_prekey_signature {
-                result.extend_from_slice(sig);
+                if let Some(ref sig) = self.pq_signed_prekey_signature {
+                    result.extend_from_slice(sig);
+                }
             }
         }
 
@@ -493,7 +499,10 @@ impl PreKeyBundle {
         let (pq_signed_prekey, pq_signed_prekey_signature) = if offset < data.len() {
             let has_pq = data[offset] != 0;
             offset += 1;
-            if has_pq && offset + 1184 + 64 <= data.len() {
+            if has_pq {
+                if offset + 1184 + 64 > data.len() {
+                    return Err(ProtocolError::InvalidMessage);
+                }
                 let mut pq_pk = vec![0u8; 1184];
                 pq_pk.copy_from_slice(&data[offset..offset + 1184]);
                 offset += 1184;
@@ -502,14 +511,16 @@ impl PreKeyBundle {
                 // offset += 64; // Implicitly at the end
                 (Some(pq_pk), Some(pq_sig))
             } else {
-                // BUG FIX: Downgrade Protection
-                // If the PQC feature is enabled, we REQUIRE the peer to provide a PQC bundle
-                // if they are on a compatible version.
-                return Err(ProtocolError::InvalidMessage);
+                // Explicit has_pq=0 marker: a classical (non-PQ) bundle.
+                // Accepting it here is correct — PQ downgrade policy is
+                // enforced at handshake negotiation (require_pq), not in
+                // the wire parser. Rejecting it broke every classical
+                // Python-SDK bundle against a pqc-enabled server.
+                (None, None)
             }
         } else {
-            // No PQC data present. If we enforce PQC, this is a failure.
-            return Err(ProtocolError::InvalidMessage);
+            // No trailing PQ section at all: legacy classical bundle.
+            (None, None)
         };
         #[cfg(not(feature = "pqc"))]
         let (pq_signed_prekey, pq_signed_prekey_signature): (

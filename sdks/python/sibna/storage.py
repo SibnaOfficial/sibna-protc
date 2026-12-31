@@ -1,5 +1,5 @@
 """
-Sibna Protocol v3.0.1 — Encrypted storage with rollback protection.
+Sibna Protocol v3.0.2 — Encrypted storage with rollback protection.
 
 Matches the Rust core (`core/src/storage.rs`, `core/src/crypto/padding.rs` for
 the AEAD envelope).
@@ -47,16 +47,46 @@ STORAGE_FORMAT_VERSION = 1
 
 
 def _derive_storage_key(password: bytes, salt: bytes) -> bytes:
-    """Derive a 32-byte storage encryption key from password + salt (Argon2id-equivalent).
+    """Derive a 32-byte storage encryption key from password + salt.
 
-    Python stdlib has no Argon2id, so we use HKDF-SHA256 as a key derivation
-    step. For production deployments with a caller-supplied password, an
-    Argon2id library (e.g. `argon2-cffi`) should be used here; the SDK raises
-    a clear error if a password is supplied but Argon2id is unavailable, to
-    avoid silently using a weak KDF.
+    Audit F-07: the previous implementation was a single HKDF-SHA256 pass
+    (~10^9 guesses/s offline) despite claiming Argon2id equivalence — the
+    salt was decorative. Password-derived keys now use real Argon2id
+    (memory-hard: 64 MiB, 3 iterations, parallelism 4) via argon2-cffi,
+    and the function FAILS CLOSED with StorageError if argon2-cffi is
+    unavailable instead of silently downgrading to a fast KDF.
     """
-    # Deterministic key derivation: HKDF-SHA256(password, salt, "SibnaStorage_v1").
-    return hkdf_storage(password, salt, b"SibnaStorage_v1", C.KEY_LENGTH)
+    if len(salt) != 32:
+        raise ValidationError("salt must be 32 bytes")
+    try:
+        from argon2.low_level import Type, hash_secret_raw
+    except ImportError as exc:  # pragma: no cover - dependency present in installs
+        raise StorageError(
+            "argon2-cffi is required for password-based storage keys "
+            "(refusing to fall back to a fast KDF)"
+        ) from exc
+    return hash_secret_raw(
+        password,
+        salt,
+        time_cost=3,
+        memory_cost=65536,  # 64 MiB
+        parallelism=4,
+        hash_len=C.KEY_LENGTH,
+        type=Type.ID,
+    )
+
+
+def _storage_subkeys(key: bytes) -> tuple[bytes, bytes]:
+    """Derive separate AEAD and manifest-MAC subkeys (audit F-17).
+
+    A single key must never serve both encryption and authentication of
+    different structures. HKDF domain separation provides independence.
+    """
+    from .crypto import hkdf as _hkdf
+
+    enc_key = _hkdf(key, salt=None, info=b"SibnaStorageEnc_v2", length=C.KEY_LENGTH)
+    mac_key = _hkdf(key, salt=None, info=b"SibnaStorageMac_v2", length=C.KEY_LENGTH)
+    return enc_key, mac_key
 
 
 def hkdf_storage(ikm: bytes, salt: bytes, info: bytes, length: int) -> bytes:
@@ -86,7 +116,16 @@ class SecureStorage:
         """Serialize, encrypt, and atomically write the payload.
 
         Returns the salt used (caller must persist it alongside the file).
+
+        ``sequence_number`` is REQUIRED (audit F-06): it is the only
+        rollback signal inside the blob/manifest pair, and defaulting it
+        to 0 made the monotonicity check vacuous. Callers must maintain
+        a strictly increasing counter per storage file.
         """
+        if sequence_number is None:
+            raise ValidationError(
+                "sequence_number is required for rollback-protected storage"
+            )
         if salt is None:
             salt = os.urandom(32)
         elif len(salt) != 32:
@@ -96,15 +135,19 @@ class SecureStorage:
 
         payload["version"] = STORAGE_FORMAT_VERSION
         payload["last_save"] = int(time.time())
-        if sequence_number is not None:
-            payload["sequence_number"] = sequence_number
+        payload["sequence_number"] = sequence_number
         if device_id is not None:
             if len(device_id) != 16:
                 raise ValidationError("device_id must be 16 bytes")
             payload["device_id"] = device_id.hex()
 
         plaintext = json.dumps(payload, sort_keys=True).encode()
-        encrypted = chacha20_poly1305_encrypt(self._enc_key, plaintext, STORAGE_AEAD_CONTEXT)
+        enc_key, mac_key = _storage_subkeys(self._enc_key)
+        # The salt is authenticated as AEAD associated data (audit F-17):
+        # tampering with the stored salt makes decryption fail.
+        encrypted = chacha20_poly1305_encrypt(
+            enc_key, plaintext, STORAGE_AEAD_CONTEXT + salt
+        )
 
         # Atomic write: MAGIC || SALT || encrypted
         blob = STORAGE_MAGIC + salt + encrypted
@@ -115,11 +158,11 @@ class SecureStorage:
             os.fsync(f.fileno())
         os.replace(tmp_path, path)
 
-        # Manifest
+        # Manifest (MAC key is a dedicated subkey, never the AEAD key)
         blob_hash = sha256(encrypted)
-        seq = sequence_number if sequence_number is not None else 0
+        seq = sequence_number
         mac_input = struct.pack("<I", STORAGE_FORMAT_VERSION) + struct.pack("<Q", seq) + blob_hash
-        manifest_mac = hmac_sha256(self._enc_key, mac_input)
+        manifest_mac = hmac_sha256(mac_key, mac_input)
         manifest = {
             "version": STORAGE_FORMAT_VERSION,
             "sequence_number": seq,
@@ -136,15 +179,47 @@ class SecureStorage:
             os.fsync(f.fileno())
         os.replace(tmp_manifest, manifest_path)
 
+        # Anchor the monotonic sequence counter OUTSIDE the blob/manifest pair
+        # (audit: old (blob, manifest) snapshots can both verify internally, so
+        #  freshness must be anchored where an attacker cannot replay it).
+        counter_path = path + ".counter"
+        tmp_counter = counter_path + ".tmp"
+        try:
+            with open(tmp_counter, "wb") as f:
+                f.write(struct.pack("<Q", seq))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_counter, counter_path)
+            # fsync the directory so the counter rename is durable.
+            try:
+                dir_fd = os.open(os.path.dirname(os.path.abspath(path)) or ".", os.O_RDONLY)
+                os.fsync(dir_fd)
+                os.close(dir_fd)
+            except OSError:
+                pass
+        except OSError as exc:
+            raise StorageError("Failed to persist storage sequence anchor") from exc
+
         return salt
 
     # ── Load ─────────────────────────────────────────────────────────
 
-    def load(self, path: str) -> Tuple[Dict[str, Any], bytes]:
+    def load(
+        self, path: str, expected_device_id: Optional[bytes] = None
+    ) -> Tuple[Dict[str, Any], bytes]:
         """Load, verify, and decrypt the payload.
 
         Returns ``(payload_dict, salt)``. Raises StorageError on any
         integrity/rollback failure.
+
+        Residual rollback limitation (audit F-06, documented honestly):
+        an attacker who snapshots the ENTIRE (blob, manifest) pair can
+        replay an older pair — both verify. Full protection requires
+        anchoring the sequence number outside the file pair (OS keychain,
+        monotonic counter service, or server-anchored sequence). What we
+        DO guarantee: mixing old blob with new manifest, tampering, and
+        sequence regressions inside a pair are all detected, and the
+        sequence number is now mandatory so the checks are meaningful.
         """
         import json as _json
 
@@ -154,13 +229,17 @@ class SecureStorage:
                 "Storage manifest missing — refusing to load (possible rollback attack)"
             )
 
-        with open(manifest_path, "r") as f:
-            manifest = _json.load(f)
+        try:
+            with open(manifest_path, "r") as f:
+                manifest = _json.load(f)
+            manifest_version = manifest["version"]
+            manifest_seq = manifest["sequence_number"]
+            manifest_blob_hash = bytes.fromhex(manifest["blob_hash"])
+            manifest_mac = bytes.fromhex(manifest["manifest_mac"])
+        except (KeyError, ValueError, TypeError) as exc:
+            raise StorageError("Storage manifest is malformed") from exc
 
-        manifest_version = manifest["version"]
-        manifest_seq = manifest["sequence_number"]
-        manifest_blob_hash = bytes.fromhex(manifest["blob_hash"])
-        manifest_mac = bytes.fromhex(manifest["manifest_mac"])
+        enc_key, mac_key = _storage_subkeys(self._enc_key)
 
         # Verify manifest HMAC (constant-time) before touching the blob.
         mac_input = (
@@ -168,13 +247,19 @@ class SecureStorage:
             + struct.pack("<Q", manifest_seq)
             + manifest_blob_hash
         )
-        expected_mac = hmac_sha256(self._enc_key, mac_input)
+        expected_mac = hmac_sha256(mac_key, mac_input)
         if not _constant_time_bytes_eq(manifest_mac, expected_mac):
             raise StorageError("Manifest HMAC verification failed — possible rollback attack")
 
-        # Read blob
+        # Read blob with a hard size cap (audit F-13/F-17).
+        max_blob = 64 * 1024 * 1024
+        size = os.path.getsize(path) if os.path.exists(path) else -1
+        if size < 0:
+            raise StorageError("Storage blob missing")
+        if size > max_blob:
+            raise StorageError("Storage blob too large")
         with open(path, "rb") as f:
-            data = f.read()
+            data = f.read(max_blob + 1)
         if len(data) < 8 + 32:
             raise StorageError("Storage blob too short")
         magic = data[:8]
@@ -188,25 +273,58 @@ class SecureStorage:
         if actual_hash != manifest_blob_hash:
             raise StorageError("Blob hash mismatch — blob tampered")
 
-        # Decrypt
-        plaintext = chacha20_poly1305_decrypt(self._enc_key, encrypted, STORAGE_AEAD_CONTEXT)
-        payload = _json.loads(plaintext.decode())
+        # Decrypt (salt authenticated via AEAD associated data)
+        try:
+            plaintext = chacha20_poly1305_decrypt(
+                enc_key, encrypted, STORAGE_AEAD_CONTEXT + salt
+            )
+            payload = _json.loads(plaintext.decode())
+        except Exception as exc:
+            raise StorageError("Storage decryption failed") from exc
 
-        # Rollback protection: sequence_number must not go backwards.
-        payload_seq = payload.get("sequence_number", 0)
-        if payload_seq < manifest_seq:
+        # Format version must match exactly (audit F-17)
+        if payload.get("version") != STORAGE_FORMAT_VERSION:
+            raise StorageError("Storage format version mismatch")
+
+        # Optional device binding: reject cross-device transplants
+        if expected_device_id is not None:
+            if len(expected_device_id) != 16:
+                raise ValidationError("expected_device_id must be 16 bytes")
+            if payload.get("device_id") != expected_device_id.hex():
+                raise StorageError("Storage device_id mismatch")
+
+        # Rollback protection: sequence_number must not go backwards and
+        # must be present (mandatory since audit F-06 fix).
+        if "sequence_number" not in payload:
+            raise StorageError("Storage payload missing sequence_number")
+        if payload["sequence_number"] < manifest_seq:
             raise StorageError("Rollback detected: sequence_number went backwards")
+
+        # Anti-rollback anchor (audit): old (blob, manifest) snapshot pairs
+        # both verify internally, so freshness is anchored in a separate
+        # counter file. A replayed old pair has a sequence <= the counter
+        # and is rejected.
+        counter_path = path + ".counter"
+        counter = None
+        try:
+            with open(counter_path, "rb") as f:
+                raw = f.read(8)
+            if len(raw) == 8:
+                counter = struct.unpack("<Q", raw)[0]
+        except (FileNotFoundError, OSError):
+            counter = None
+        if counter is not None and payload["sequence_number"] < counter:
+            raise StorageError(
+                "Rollback detected: sequence did not advance beyond anchored counter"
+            )
 
         return payload, salt
 
 
 def _constant_time_bytes_eq(a: bytes, b: bytes) -> bool:
-    if len(a) != len(b):
-        return False
-    result = 0
-    for x, y in zip(a, b):
-        result |= x ^ y
-    return result == 0
+    import hmac
+
+    return hmac.compare_digest(a, b)
 
 
 __all__ = [

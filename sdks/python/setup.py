@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
-Sibna Protocol v3.0.1 — Pure Python SDK
+Sibna Protocol v3.0.2 — Pure Python SDK
 """
 
 from setuptools import setup, find_packages
 import os
 
-version = "3.0.1"
+version = "3.0.2"
 
 setup(
     name="sibna",
     version=version,
     author="Sibna Security Team",
     author_email="security@sibna.dev",
-    description="Sibna Protocol v3.0.1 — Ultra-Secure Communication Protocol (pure Python)",
+    description="Sibna Protocol v3.0.2 — Ultra-Secure Communication Protocol (pure Python)",
     long_description=open("README.md").read() if os.path.exists("README.md") else "",
     long_description_content_type="text/markdown",
     url="https://github.com/SibnaOfficial/sibna-protc",

@@ -1,5 +1,5 @@
 """
-Sibna Protocol v3.0.1 — Message padding for metadata resistance.
+Sibna Protocol v3.0.2 — Message padding for metadata resistance.
 
 Wire-compatible with the Rust core (`core/src/crypto/padding.rs`).
 

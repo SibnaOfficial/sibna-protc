@@ -4,8 +4,13 @@
 //! by signing a server-issued challenge. No passwords stored.
 //!
 //! # Security Fixes
-//! N-03: Challenge is now stored as HMAC-SHA256(challenge, jwt_secret) rather
-//!       than plaintext. Prevents DB-read attacks from recovering live challenges.
+//! N-03: Challenge is stored ONLY as HMAC-SHA256(challenge_hex, jwt_secret)
+//!       plus expiry — the plaintext challenge is never persisted, so a
+//!       DB read cannot recover live challenges to forge proofs.
+//! A-01: Every prove attempt burns the pending challenge (one attempt per
+//!       challenge), and the client signs a domain-separated payload
+//!       (`SibnaAuthChallenge_v1\0 || challenge_bytes`) so a signature
+//!       harvested from another raw-signing context cannot be replayed.
 
 use crate::{enforce_rate_limit, AppState};
 use axum::extract::ConnectInfo;
@@ -21,6 +26,12 @@ use sha2::Sha256;
 use std::net::SocketAddr;
 use subtle::ConstantTimeEq;
 use tracing::warn;
+
+/// Domain separator for the auth challenge signature. The client signs
+/// `AUTH_CHALLENGE_DOMAIN || challenge_bytes` with its identity key —
+/// never the raw challenge — preventing cross-protocol signature reuse
+/// against the shared Ed25519 identity key.
+pub const AUTH_CHALLENGE_DOMAIN: &[u8] = b"SibnaAuthChallenge_v1\x00";
 
 /// JWT claims
 #[derive(Serialize, Deserialize, Clone)]
@@ -86,8 +97,11 @@ pub async fn challenge_handler(
         return r;
     }
 
-    // Validate identity key length
-    if req.identity_key_hex.len() != 64 {
+    // Validate identity key format (64 hex chars = 32-byte Ed25519 key)
+    // BEFORE it is used as a rate-limit/DB key (audit H5).
+    if req.identity_key_hex.len() != 64
+        || !req.identity_key_hex.chars().all(|c| c.is_ascii_hexdigit())
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "invalid identity_key length"})),
@@ -103,15 +117,16 @@ pub async fn challenge_handler(
     let db_key = format!("challenge:{}", req.identity_key_hex);
     let expires_at = Utc::now().timestamp() + 60;
 
-    // FIX N-03: store an HMAC-SHA256 of the challenge keyed by the JWT secret.
-    // If the redb DB is read by an attacker, they cannot recover the challenge
-    // bytes and therefore cannot forge a valid proof response.
+    // FIX N-03: store ONLY an HMAC-SHA256 of the challenge keyed by the
+    // JWT secret, plus expiry. The plaintext challenge is never written
+    // to the DB: if the redb is read by an attacker they cannot recover
+    // live challenge bytes and forge a proof.
     let mut mac = Hmac::<Sha256>::new_from_slice(state.rt.jwt_secret.as_bytes())
         .expect("HMAC accepts keys of any length");
     mac.update(challenge_hex.as_bytes());
     let challenge_mac = hex::encode(mac.finalize().into_bytes());
 
-    let value = format!("{}:{}:{}", challenge_hex, challenge_mac, expires_at);
+    let value = format!("{}:{}", challenge_mac, expires_at);
     state
         .db
         .tree_challenges
@@ -144,9 +159,12 @@ pub async fn prove_handler(
         return r;
     }
 
-    // 1. Look up the challenge
+    // 1. Look up the challenge — and BURN it immediately (audit A-01).
+    // One challenge = one prove attempt: any outcome (success, bad
+    // signature, expired, malformed) consumes it, so an attacker cannot
+    // brute-force signatures or replay a captured proof.
     let db_key = format!("challenge:{}", req.identity_key_hex);
-    let stored = match state.db.tree_challenges.get(db_key.as_bytes()) {
+    let stored = match state.db.tree_challenges.remove(db_key.as_bytes()) {
         Ok(Some(v)) => {
             let v: Vec<u8> = v;
             String::from_utf8_lossy(&v).to_string()
@@ -154,69 +172,28 @@ pub async fn prove_handler(
         _ => return (StatusCode::UNAUTHORIZED, "No pending challenge").into_response(),
     };
 
-    let parts: Vec<&str> = stored.splitn(3, ':').collect();
-    if parts.len() != 3 {
+    // Stored format: "{challenge_mac_hex}:{expires_at}" — HMAC only.
+    let parts: Vec<&str> = stored.splitn(2, ':').collect();
+    if parts.len() != 2 {
         return (StatusCode::INTERNAL_SERVER_ERROR, "Bad challenge format").into_response();
     }
+    let (stored_mac_hex, expires_str) = (parts[0], parts[1]);
 
-    let (stored_challenge_hex, stored_mac_hex, expires_str) = (parts[0], parts[1], parts[2]);
-
-    // Compute HMAC of the stored challenge, then compare using constant-time
-    // byte equality. A non-constant-time string comparison is a timing oracle that
-    // lets an attacker recover the expected HMAC byte-by-byte from latency.
-    let mut mac = Hmac::<Sha256>::new_from_slice(state.rt.jwt_secret.as_bytes())
-        .expect("HMAC accepts any key length");
-    mac.update(stored_challenge_hex.as_bytes());
-    let computed_mac_bytes = mac.finalize().into_bytes();
-
-    let stored_mac_bytes = match hex::decode(stored_mac_hex) {
-        Ok(b) => b,
-        Err(_) => {
-            state.db.tree_challenges.remove(db_key.as_bytes()).ok();
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Challenge integrity error",
-            )
-                .into_response();
-        }
-    };
-    if computed_mac_bytes.ct_eq(&stored_mac_bytes[..]).unwrap_u8() == 0 {
-        warn!(
-            "AUTH_PROVE: challenge HMAC mismatch — possible DB tampering for {}",
-            &req.identity_key_hex[..16.min(req.identity_key_hex.len())]
-        );
-        state.db.tree_challenges.remove(db_key.as_bytes()).ok();
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Challenge integrity error",
-        )
-            .into_response();
-    }
-
-    let expected_challenge_hex = stored_challenge_hex;
-    // Return a 500 if the expiry field cannot be parsed rather than
-    // silently using 0, which causes a confusing "Challenge expired" error.
     let expires_at: i64 = match expires_str.parse() {
         Ok(v) => v,
         Err(_) => {
-            state.db.tree_challenges.remove(db_key.as_bytes()).ok();
             return (StatusCode::INTERNAL_SERVER_ERROR, "Bad challenge format").into_response();
         }
     };
     if Utc::now().timestamp() > expires_at {
-        state.db.tree_challenges.remove(db_key.as_bytes()).ok();
         return (StatusCode::UNAUTHORIZED, "Challenge expired").into_response();
     }
 
-    // 2. Verify the challenge matches what was sent using constant-time comparison
-    let req_challenge_bytes = match hex::decode(&req.challenge_hex) {
-        Ok(b) => b,
-        Err(_) => return (StatusCode::BAD_REQUEST, "Invalid challenge hex").into_response(),
-    };
-    let expected_challenge_bytes = match hex::decode(expected_challenge_hex) {
+    // 2. Verify the submitted challenge matches the stored HMAC
+    // (constant-time). The DB never held the plaintext challenge.
+    let stored_mac_bytes = match hex::decode(stored_mac_hex) {
         Ok(b) => b,
         Err(_) => {
-            state.db.tree_challenges.remove(db_key.as_bytes()).ok();
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Challenge integrity error",
@@ -224,14 +201,18 @@ pub async fn prove_handler(
                 .into_response();
         }
     };
-
-    if req_challenge_bytes
-        .ct_eq(&expected_challenge_bytes)
-        .unwrap_u8()
-        == 0
-    {
+    let mut mac = Hmac::<Sha256>::new_from_slice(state.rt.jwt_secret.as_bytes())
+        .expect("HMAC accepts any key length");
+    mac.update(req.challenge_hex.as_bytes());
+    let computed_mac_bytes = mac.finalize().into_bytes();
+    if computed_mac_bytes.ct_eq(&stored_mac_bytes[..]).unwrap_u8() == 0 {
         return (StatusCode::UNAUTHORIZED, "Challenge mismatch").into_response();
     }
+
+    let req_challenge_bytes = match hex::decode(&req.challenge_hex) {
+        Ok(b) if b.len() == 32 => b,
+        _ => return (StatusCode::BAD_REQUEST, "Invalid challenge hex").into_response(),
+    };
 
     // 3. Decode identity key and signature
     let key_bytes = match hex::decode(&req.identity_key_hex) {
@@ -262,17 +243,26 @@ pub async fn prove_handler(
     };
     let signature = Signature::from_bytes(&sig_arr);
 
-    let challenge_bytes = match hex::decode(&req.challenge_hex) {
-        Ok(b) => b,
-        Err(_) => return (StatusCode::BAD_REQUEST, "Invalid challenge hex").into_response(),
-    };
+    // 3. Verify the Ed25519 signature over the DOMAIN-SEPARATED payload
+    // (audit A-01): clients sign `AUTH_CHALLENGE_DOMAIN || challenge`,
+    // never the raw challenge, so signatures cannot be transplanted
+    // from other contexts that sign raw bytes.
+    let mut signed_payload =
+        Vec::with_capacity(AUTH_CHALLENGE_DOMAIN.len() + req_challenge_bytes.len());
+    signed_payload.extend_from_slice(AUTH_CHALLENGE_DOMAIN);
+    signed_payload.extend_from_slice(&req_challenge_bytes);
 
-    if verifying_key.verify(&challenge_bytes, &signature).is_err() {
+    if verifying_key.verify(&signed_payload, &signature).is_err() {
+        warn!(
+            "AUTH_PROVE: signature verification failed for {}",
+            req.identity_key_hex
+                .get(..16)
+                .unwrap_or(&req.identity_key_hex)
+        );
         return (StatusCode::UNAUTHORIZED, "Signature verification failed").into_response();
     }
 
-    // 4. Invalidate challenge (one-time use)
-    state.db.tree_challenges.remove(db_key.as_bytes()).ok();
+    // 4. Challenge already burned at lookup (one-time use, any outcome).
 
     // 5. Issue JWT (24h expiry)
     let now = Utc::now().timestamp();

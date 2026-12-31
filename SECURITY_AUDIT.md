@@ -1,3 +1,5 @@
+> **SUPERSEDED (2026-12-29):** This was the pre-repair audit ledger. Several statuses below no longer match the code (e.g. version metadata, test counts, and the F-002 delayed-message fix, which is only complete after the 2026-12-29 Rust `Encryptor` change). The current, verified record is [`SECURITY_AUDIT_REPORT.md`](SECURITY_AUDIT_REPORT.md). Read this file as history only.
+
 # SIBNA PROTOCOL v3.0.2 — SECURITY & CORRECTNESS AUDIT LEDGER
 
 **Repository:** SibnaOfficial/sibna-protc (local snapshot)

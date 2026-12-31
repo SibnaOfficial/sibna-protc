@@ -57,6 +57,10 @@ class SessionNotFoundError(SibnaError):
     """Requested session does not exist."""
 
 
+class P2pError(SibnaError):
+    """P2P transport or handshake error."""
+
+
 __all__ = [
     "SibnaError",
     "AuthError",
@@ -67,4 +71,5 @@ __all__ = [
     "StorageError",
     "KeyNotFoundError",
     "SessionNotFoundError",
+    "P2pError",
 ]

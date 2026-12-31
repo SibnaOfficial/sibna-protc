@@ -1,4 +1,4 @@
-//! Group Messaging (MLS-style) — Sibna Protocol v3.0.1
+//! Group Messaging (MLS-style) — Sibna Protocol v3.0.2
 //! Group Messaging - Sender Keys Implementation
 //!
 //! Implements the Sender Keys protocol for efficient group encryption.
@@ -12,6 +12,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::crypto::{constant_time_eq, CryptoHandler, SecureRandom};
 use crate::error::{ProtocolError, ProtocolResult};
+use x25519_dalek::{PublicKey, StaticSecret};
 
 /// Group ID type
 pub type GroupId = [u8; 32];
@@ -22,20 +23,33 @@ pub const MAX_GROUP_SIZE: usize = 1000;
 /// Maximum message size for group messages
 pub const MAX_GROUP_MESSAGE_SIZE: usize = 10 * 1024 * 1024; // 10 MB
 
-/// Sender Key for group messaging
-#[derive(Serialize, Deserialize, Clone, Debug)]
+/// Sender Key for group messaging (manual Debug — audit H9: derived
+/// Debug printed the chain key).
+#[derive(Serialize, Deserialize, Clone)]
 pub struct SenderKey {
     /// Chain key for message derivation
     #[serde(with = "serde_bytes")]
     pub chain_key: Vec<u8>,
     /// Current message number
-    pub message_number: u32,
+    pub message_number: u64,
     /// Expiration timestamp
     pub expiration: Option<u64>,
     /// Key creation timestamp
     pub created_at: u64,
     /// Key ID for rotation
     pub key_id: u32,
+}
+
+impl std::fmt::Debug for SenderKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SenderKey")
+            .field("chain_key", &"<redacted>")
+            .field("message_number", &self.message_number)
+            .field("expiration", &self.expiration)
+            .field("created_at", &self.created_at)
+            .field("key_id", &self.key_id)
+            .finish()
+    }
 }
 
 impl Zeroize for SenderKey {
@@ -154,33 +168,62 @@ impl SenderKey {
     }
 }
 
-/// Sender Key Distribution Message
-#[derive(Serialize, Deserialize, Clone, Debug)]
+/// Sender Key Distribution Message (wire format v2).
+///
+/// Wire format (must match the Python SDK exactly):
+///   group_id(32) || sender_public_key(32) || key_id(u32 LE) ||
+///   timestamp(i64 LE) || enc_key_len(u32 LE) || encrypted_key ||
+///   sig_len(u32 LE) || signature(64) ||
+///   ephemeral_public_key(32) || recipient_public_key(32) ||
+///   sender_message_number(u64 LE)
+///
+/// Signed bytes (domain-separated):
+///   b"SibnaGroupKeyDistribute_v2\x00" ||
+///   group_id || sender_public_key || recipient_public_key ||
+///   ephemeral_public_key || key_id(u32 LE) ||
+///   sender_message_number(u64 LE) || timestamp(i64 LE) ||
+///   enc_key_len(u32 LE) || encrypted_key
+///
+/// Every field that affects acceptance is covered by the signature, and the
+/// ephemeral + recipient keys travel inside the signed message instead of a
+/// separate unauthenticated channel.
+#[derive(Serialize, Deserialize, Clone)]
 pub struct SenderKeyMessage {
     /// Group ID
     pub group_id: GroupId,
-    /// Sender's public key
+    /// Sender's public key (Ed25519)
     pub sender_public_key: [u8; 32],
-    /// Encrypted sender key
+    /// Intended recipient's public key (Ed25519) — bound inside the signature
+    pub recipient_public_key: [u8; 32],
+    /// Ephemeral X25519 public key used to encrypt the chain key — bound inside
+    /// the signature
+    pub ephemeral_public_key: [u8; 32],
+    /// Encrypted sender key (ChaCha20-Poly1305)
     #[serde(with = "serde_bytes")]
     pub encrypted_key: Vec<u8>,
-    /// Signature
+    /// Ed25519 signature over signable_bytes()
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
-    /// Timestamp
-    pub timestamp: u64,
     /// Key ID
     pub key_id: u32,
+    /// Sender's next message number (installed exactly by the receiver)
+    pub sender_message_number: u64,
+    /// Timestamp (unix seconds)
+    pub timestamp: i64,
 }
 
+const SENDER_KEY_DISTRIBUTE_DOMAIN: &[u8] = b"SibnaGroupKeyDistribute_v2\x00";
+
 impl SenderKeyMessage {
-    /// Create a new sender key message
+    /// Create a new sender key distribution message (unsigned).
     pub fn new(
         group_id: GroupId,
         sender_public_key: [u8; 32],
+        recipient_public_key: [u8; 32],
+        ephemeral_public_key: [u8; 32],
         encrypted_key: Vec<u8>,
-        signature: Vec<u8>,
         key_id: u32,
+        sender_message_number: u64,
     ) -> Self {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -188,42 +231,178 @@ impl SenderKeyMessage {
                 tracing::error!("clock regression: {:?}", e);
                 std::time::Duration::from_secs(u64::MAX / 2)
             })
-            .as_secs();
+            .as_secs() as i64;
 
         Self {
             group_id,
             sender_public_key,
+            recipient_public_key,
+            ephemeral_public_key,
             encrypted_key,
-            signature,
-            timestamp,
+            signature: Vec::new(),
             key_id,
+            sender_message_number,
+            timestamp,
         }
     }
 
-    /// Validate the message
+    /// Validate structure before signature checks
     pub fn validate(&self) -> ProtocolResult<()> {
-        // Check timestamp (not older than 1 hour, not in future)
+        if self.signature.len() != 64 {
+            return Err(ProtocolError::InvalidSignature);
+        }
+        if self.encrypted_key.len() > MAX_GROUP_MESSAGE_SIZE + 1024 {
+            return Err(ProtocolError::InvalidMessage);
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| ProtocolError::InternalError)?
-            .as_secs();
-
+            .as_secs() as i64;
         if self.timestamp > now + 300 {
-            // 5 minutes in future
             return Err(ProtocolError::InvalidMessage);
         }
-
         if now > self.timestamp + 3600 {
-            // 1 hour old
             return Err(ProtocolError::Expired);
         }
-
         Ok(())
+    }
+
+    /// Sign with the sender's Ed25519 identity seed
+    pub fn sign(&mut self, signing_key_seed: &[u8; 32]) -> ProtocolResult<()> {
+        use ed25519_dalek::{Signer, SigningKey};
+        let sk = SigningKey::from_bytes(signing_key_seed);
+        let sig = sk.sign(self.signable_bytes().as_slice()).to_bytes();
+        self.signature = sig.to_vec();
+        Ok(())
+    }
+
+    /// Verify the Ed25519 signature against the sender's public key
+    pub fn verify_signature(&self, sender_public_key: &[u8; 32]) -> bool {
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        if self.signature.len() != 64 {
+            return false;
+        }
+        let vk = match VerifyingKey::from_bytes(sender_public_key) {
+            Ok(vk) => vk,
+            Err(_) => return false,
+        };
+        let sig = match Signature::from_slice(&self.signature) {
+            Ok(sig) => sig,
+            Err(_) => return false,
+        };
+        vk.verify(self.signable_bytes().as_slice(), &sig).is_ok()
+    }
+
+    /// Bytes covered by the signature (domain-separated; fixed-size fields,
+    /// only ``encrypted_key`` is length-prefixed).
+    pub fn signable_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(SENDER_KEY_DISTRIBUTE_DOMAIN);
+        buf.extend_from_slice(&self.group_id);
+        buf.extend_from_slice(&self.sender_public_key);
+        buf.extend_from_slice(&self.recipient_public_key);
+        buf.extend_from_slice(&self.ephemeral_public_key);
+        buf.extend_from_slice(&self.key_id.to_le_bytes());
+        buf.extend_from_slice(&self.sender_message_number.to_le_bytes());
+        buf.extend_from_slice(&self.timestamp.to_le_bytes());
+        buf.extend_from_slice(&(self.encrypted_key.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&self.encrypted_key);
+        buf
+    }
+
+    /// Serialize to wire format (order must match the Python SDK exactly).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&self.group_id);
+        buf.extend_from_slice(&self.sender_public_key);
+        buf.extend_from_slice(&self.key_id.to_le_bytes());
+        buf.extend_from_slice(&self.timestamp.to_le_bytes());
+        buf.extend_from_slice(&(self.encrypted_key.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&self.encrypted_key);
+        buf.extend_from_slice(&(self.signature.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&self.signature);
+        buf.extend_from_slice(&self.ephemeral_public_key);
+        buf.extend_from_slice(&self.recipient_public_key);
+        buf.extend_from_slice(&self.sender_message_number.to_le_bytes());
+        buf
+    }
+
+    /// Deserialize from wire format with strict bounds checking.
+    pub fn from_bytes(data: &[u8]) -> ProtocolResult<Self> {
+        // Fixed prefix: 32+32+4+8+4 = 80 bytes before encrypted_key
+        if data.len() < 80 {
+            return Err(ProtocolError::InvalidMessage);
+        }
+        let mut offset = 0;
+        let read32 = |data: &[u8], offset: &mut usize| -> ProtocolResult<[u8; 32]> {
+            if *offset + 32 > data.len() {
+                return Err(ProtocolError::InvalidMessage);
+            }
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&data[*offset..*offset + 32]);
+            *offset += 32;
+            Ok(out)
+        };
+        let group_id = read32(data, &mut offset)?;
+        let sender_public_key = read32(data, &mut offset)?;
+        if offset + 4 > data.len() {
+            return Err(ProtocolError::InvalidMessage);
+        }
+        let key_id = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+        offset += 4;
+        if offset + 8 > data.len() {
+            return Err(ProtocolError::InvalidMessage);
+        }
+        let timestamp = i64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
+        offset += 8;
+        if offset + 4 > data.len() {
+            return Err(ProtocolError::InvalidMessage);
+        }
+        let enc_key_len = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        if offset + enc_key_len > data.len() {
+            return Err(ProtocolError::InvalidMessage);
+        }
+        let encrypted_key = data[offset..offset + enc_key_len].to_vec();
+        offset += enc_key_len;
+        if offset + 4 > data.len() {
+            return Err(ProtocolError::InvalidMessage);
+        }
+        let sig_len = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        if sig_len != 64 || offset + sig_len > data.len() {
+            return Err(ProtocolError::InvalidMessage);
+        }
+        let signature = data[offset..offset + sig_len].to_vec();
+        offset += sig_len;
+        let ephemeral_public_key = read32(data, &mut offset)?;
+        let recipient_public_key = read32(data, &mut offset)?;
+        if offset + 8 > data.len() {
+            return Err(ProtocolError::InvalidMessage);
+        }
+        let sender_message_number =
+            u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
+        offset += 8;
+        if offset != data.len() {
+            return Err(ProtocolError::InvalidMessage);
+        }
+        Ok(Self {
+            group_id,
+            sender_public_key,
+            recipient_public_key,
+            ephemeral_public_key,
+            encrypted_key,
+            signature,
+            key_id,
+            sender_message_number,
+            timestamp,
+        })
     }
 }
 
-/// Group Session state
-#[derive(Serialize, Deserialize, Clone, Debug)]
+/// Group Session state (manual Debug — audit H9: derived Debug printed
+/// member chain keys and our Ed25519 signing seed).
+#[derive(Serialize, Deserialize, Clone)]
 pub struct GroupSession {
     /// Group ID
     pub group_id: GroupId,
@@ -246,6 +425,28 @@ pub struct GroupSession {
     /// Our Ed25519 signing key (32-byte seed) for message authentication.
     /// Required to sign outgoing group messages and prevent impersonation.
     pub our_signing_key: Option<[u8; 32]>,
+}
+
+impl std::fmt::Debug for GroupSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupSession")
+            .field("group_id", &hex::encode(self.group_id))
+            .field("epoch", &self.epoch)
+            .field("members", &self.members.len())
+            .field(
+                "sender_keys",
+                &format!("<redacted x{}>", self.sender_keys.len()),
+            )
+            .field(
+                "our_signing_key",
+                &if self.our_signing_key.is_some() {
+                    "<redacted>"
+                } else {
+                    "<none>"
+                },
+            )
+            .finish()
+    }
 }
 
 impl GroupSession {
@@ -354,7 +555,7 @@ impl GroupSession {
         let mut message = GroupMessage {
             group_id: self.group_id,
             sender_key_id: sender_key.key_id,
-            message_number: sender_key.message_number - 1,
+            message_number: (sender_key.message_number - 1) as u32,
             ciphertext,
             epoch: self.epoch,
             timestamp,
@@ -413,33 +614,54 @@ impl GroupSession {
             return Err(ProtocolError::AuthenticationFailed);
         }
 
-        let sender_key = self
+        let stored_key = self
             .sender_keys
-            .get_mut(sender_public_key)
-            .ok_or_else(|| ProtocolError::KeyNotFound)?;
+            .get(sender_public_key)
+            .ok_or_else(|| ProtocolError::KeyNotFound)?
+            .clone();
 
         // Check if key ID matches
-        if sender_key.key_id != message.sender_key_id {
+        if stored_key.key_id != message.sender_key_id {
+            return Err(ProtocolError::InvalidMessage);
+        }
+
+        // Transactional decrypt (audit H10): derive on a clone and commit
+        // only after AEAD verification succeeds, so a tampered/replayed
+        // message cannot burn chain keys and desync the sender.
+        let mut work = stored_key;
+
+        if u64::from(message.message_number) < work.message_number {
+            // Already-consumed message number (replay). The Rust receiver
+            // has no skipped-key cache (Python does); older out-of-order
+            // messages are rejected rather than desyncing state.
             return Err(ProtocolError::InvalidMessage);
         }
 
         // Bound the number of skipped messages to prevent DoS.
-        // Prevent u32 overflow on pathological input.
-        const MAX_SKIP_GROUP: u32 = 500;
-        if message.message_number > sender_key.message_number + MAX_SKIP_GROUP {
+        // checked_add: a stored counter near u32::MAX must not
+        // overflow-panic (audit H7).
+        const MAX_SKIP_GROUP: u64 = 500;
+        let limit = work
+            .message_number
+            .checked_add(MAX_SKIP_GROUP)
+            .ok_or(ProtocolError::MaxSkippedMessagesExceeded)?;
+        if u64::from(message.message_number) > limit {
             return Err(ProtocolError::MaxSkippedMessagesExceeded);
         }
-        // Derive message keys until we reach the target
-        while sender_key.message_number < message.message_number {
-            sender_key.next_message_key()?;
+        // Derive message keys until we reach the target (on the clone)
+        while work.message_number < message.message_number.into() {
+            work.next_message_key()?;
         }
 
-        let message_key = sender_key.next_message_key()?;
+        let message_key = work.next_message_key()?;
         let crypto = CryptoHandler::new(&message_key)?;
 
         let plaintext = crypto
             .decrypt(&message.ciphertext, &self.group_id)
             .map_err(ProtocolError::from)?;
+
+        // AEAD succeeded — commit advanced state.
+        self.sender_keys.insert(*sender_public_key, work);
 
         self.touch();
 
@@ -475,6 +697,79 @@ impl GroupSession {
         }
 
         self.sender_keys.insert(public_key, key);
+        self.touch();
+        Ok(())
+    }
+
+    /// Install a sender key from a signed distribution message (wire format v2).
+    ///
+    /// Mirrors the Python SDK: verifies the signature, group match, recipient
+    /// binding, membership (when the member list is populated), key-ID
+    /// rollback, and installs the chain at the exact signed
+    /// ``sender_message_number``.
+    pub fn process_key_distribution(
+        &mut self,
+        msg: &SenderKeyMessage,
+        our_x25519: &StaticSecret,
+        their_ephemeral_public_key: &PublicKey,
+        expected_sender: Option<&[u8; 32]>,
+    ) -> ProtocolResult<()> {
+        if !msg.verify_signature(&msg.sender_public_key) {
+            return Err(ProtocolError::InvalidSignature);
+        }
+        if msg.group_id != self.group_id {
+            return Err(ProtocolError::InvalidMessage);
+        }
+        if let Some(expected) = expected_sender {
+            if msg.sender_public_key != *expected {
+                return Err(ProtocolError::InvalidMessage);
+            }
+        }
+        if !self.members.is_empty() && !self.members.contains(&msg.sender_public_key) {
+            return Err(ProtocolError::InvalidMessage);
+        }
+        // Recipient binding: if the message binds a recipient, it must be us.
+        let our_pub = PublicKey::from(our_x25519);
+        if msg.recipient_public_key != [0u8; 32]
+            && msg.recipient_public_key != our_pub.to_bytes()
+        {
+            return Err(ProtocolError::InvalidMessage);
+        }
+
+        // Derive the chain key: X25519(our static, their ephemeral) -> HKDF ->
+        // ChaCha20-Poly1305 decrypt.
+        let shared = our_x25519.diffie_hellman(their_ephemeral_public_key);
+        let mut enc_key = [0u8; 32];
+        Hkdf::<Sha256>::new(None, shared.as_bytes())
+            .expand(b"SibnaGroupKeyDistribute_v3", &mut enc_key)
+            .map_err(|_| ProtocolError::KeyDerivationFailed)?;
+        let crypto = CryptoHandler::new(&enc_key)?;
+        let chain_key = crypto
+            .decrypt(&msg.encrypted_key, &[])
+            .map_err(ProtocolError::from)?;
+
+        // Key-ID rollback protection.
+        if let Some(existing) = self.sender_keys.get(&msg.sender_public_key) {
+            if msg.key_id <= existing.key_id {
+                return Err(ProtocolError::InvalidArgument);
+            }
+        }
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| ProtocolError::InternalError)?
+            .as_secs();
+
+        self.sender_keys.insert(
+            msg.sender_public_key,
+            SenderKey {
+                chain_key: chain_key.to_vec(),
+                message_number: msg.sender_message_number,
+                expiration: Some(now + SenderKey::DEFAULT_EXPIRATION_SECS),
+                created_at: now,
+                key_id: msg.key_id,
+            },
+        );
         self.touch();
         Ok(())
     }

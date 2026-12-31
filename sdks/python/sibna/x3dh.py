@@ -1,5 +1,5 @@
 """
-Sibna Protocol v3.0.1 — Extended Triple Diffie-Hellman (X3DH).
+Sibna Protocol v3.0.2 — Extended Triple Diffie-Hellman (X3DH).
 
 Implements the X3DH handshake as specified in `PROTOCOL_SPECIFICATION.md`
 §2 and as implemented by the Rust core
@@ -96,6 +96,17 @@ class PreKeyBundle:
     pq_signed_prekey_signature: Optional[bytes] = None
     bundle_signature: bytes = bytes(64)
 
+    def __post_init__(self) -> None:
+        # Normalize device_id: callers historically passed 16 raw bytes;
+        # the wire format field is a u32 (first 4 bytes, little-endian).
+        if isinstance(self.device_id, (bytes, bytearray)):
+            raw = bytes(self.device_id)
+            self.device_id = int.from_bytes((raw + bytes(4))[:4], "little")
+        elif isinstance(self.device_id, int):
+            self.device_id = self.device_id & 0xFFFFFFFF
+        else:
+            raise ValidationError("device_id must be int or bytes")
+
     def verify_spk_signature(self) -> bool:
         """Verify the Ed25519 signature over the signed prekey.
 
@@ -108,6 +119,56 @@ class PreKeyBundle:
         signed_payload = C.SPK_SIGN_DOMAIN + self.signed_prekey
         return Ed25519KeyPair.verify_with_key(
             self.identity_key, signed_payload, self.signed_prekey_signature
+        )
+
+    def verify_bundle_signature(self) -> bool:
+        """Verify the whole-bundle Ed25519 signature (audit F-01).
+
+        The bundle signature covers ``signing_bytes()`` — including the
+        X25519 identity key, one-time prekey, expiry, device binding and
+        PQ key — signed by the bundle's own identity key. Without this
+        check a relay could substitute any of those fields.
+        """
+        if len(self.identity_key) != C.ED25519_PUBLIC_KEY_LENGTH:
+            return False
+        if len(self.bundle_signature) != C.ED25519_SIGNATURE_LENGTH:
+            return False
+        if self.bundle_signature == bytes(C.ED25519_SIGNATURE_LENGTH):
+            return False
+        return Ed25519KeyPair.verify_with_key(
+            self.identity_key, self.signing_bytes(), self.bundle_signature
+        )
+
+    def verify_device_signature(self) -> bool:
+        """Verify the root -> device binding signature when present.
+
+        Signed bytes: ``identity_key || device_id_u32_LE`` verified
+        against ``root_identity_key``. When no root key is bound
+        (all-zero field, legacy hand-built bundles) this returns True
+        vacuously — callers that require a root binding must check the
+        field themselves (see ``x3dh_initiator(expected_identity_key=...)``).
+        """
+        if self.root_identity_key == bytes(32):
+            return True
+        if len(self.root_identity_key) != 32:
+            return False
+        if len(self.device_signature) != C.ED25519_SIGNATURE_LENGTH:
+            return False
+        payload = self.identity_key + self.device_id.to_bytes(4, "little")
+        return Ed25519KeyPair.verify_with_key(
+            self.root_identity_key, payload, self.device_signature
+        )
+
+    def verify_pq_signature(self) -> bool:
+        """Verify the ML-KEM public-key signature when PQ material present."""
+        if self.pq_public_key is None:
+            return True
+        if self.pq_signed_prekey_signature is None:
+            return False
+        if len(self.pq_signed_prekey_signature) != C.ED25519_SIGNATURE_LENGTH:
+            return False
+        return Ed25519KeyPair.verify_with_key(
+            self.identity_key, self.pq_public_key, self.pq_signed_prekey_signature
         )
 
     def signing_bytes(self) -> bytes:
@@ -137,11 +198,16 @@ class PreKeyBundle:
         out.extend(self.device_signature)
 
         # PQ fields: presence byte, 1184-byte ML-KEM-768 public key, 64-byte Ed25519 signature
+        # The signature field is ALWAYS present (zero-filled when unset) so
+        # signing_bytes() is canonical and round-trips through the parser,
+        # which requires exact lengths (audit F-21).
         if self.pq_public_key is not None:
             out.append(1)  # PQ presence byte
             out.extend(self.pq_public_key)  # 1184 bytes
             if self.pq_signed_prekey_signature is not None:
                 out.extend(self.pq_signed_prekey_signature)  # 64 bytes
+            else:
+                out.extend(bytes(C.ED25519_SIGNATURE_LENGTH))
 
         return bytes(out)
 
@@ -291,14 +357,22 @@ def prekey_bundle_to_bytes(bundle: PreKeyBundle) -> bytes:
     return bundle.signing_bytes() + bundle.bundle_signature
 
 
-@dataclass
+@dataclass(repr=False)
 class X3DHResult:
-    """Result of X3DH key agreement."""
+    """Result of X3DH key agreement.
+
+    ``repr=False`` with a redacted custom repr (audit F-12): the auto-generated
+    dataclass repr printed the shared secret and raw DH outputs, leaking
+    session key material into logs.
+    """
 
     shared_secret: bytes
     dh_results: list[bytes]
     pq_ciphertext: Optional[bytes] = None
     session_id: str = ""
+
+    def __repr__(self) -> str:
+        return "<X3DHResult shared_secret=<redacted>>"
 
 
 def _validate_bundle_lengths(bundle: PreKeyBundle) -> None:
@@ -337,19 +411,55 @@ def x3dh_initiator(
     peer_device_id: bytes = bytes(16),
     transcript_hash_ext: bytes = bytes(32),
     use_pq: bool = False,
+    expected_identity_key: Optional[bytes] = None,
+    expected_x25519_identity_key: Optional[bytes] = None,
 ) -> X3DHResult:
     """X3DH key agreement — initiator side.
 
-    Verifies the peer's signed-prekey signature *before* any DH computation.
-    Raises CryptoError on invalid signature.
+    Verifies, BEFORE any DH computation (audit F-01):
+      1. SPK signature (spec §2.2),
+      2. whole-bundle signature over ``signing_bytes()`` — binds the
+         X25519 identity key, one-time prekey, expiry, device and PQ
+         fields to the Ed25519 identity,
+      3. device-binding signature when a root key is present,
+      4. PQ-key signature when PQ material is present,
+      5. bundle expiry (rejects expired bundles),
+      6. optional out-of-band identity pinning via
+         ``expected_identity_key`` / ``expected_x25519_identity_key``.
+
+    Raises CryptoError on any verification failure.
     """
     _validate_bundle_lengths(peer_bundle)
     _device_id_bytes(our_device_id)
     _device_id_bytes(peer_device_id)
 
+    # --- 0. Identity pinning (TOFU/out-of-band verification) -------------
+    if expected_identity_key is not None and peer_bundle.identity_key != expected_identity_key:
+        raise CryptoError("Bundle identity key does not match expected (pinned) identity")
+    if (
+        expected_x25519_identity_key is not None
+        and peer_bundle.x25519_identity_key != expected_x25519_identity_key
+    ):
+        raise CryptoError("Bundle X25519 identity key does not match expected (pinned) identity")
+
+    # --- 0b. Bundle expiry ------------------------------------------------
+    now = int(time.time())
+    if peer_bundle.expiration and peer_bundle.expiration < now:
+        raise CryptoError("PreKeyBundle expired — rejecting bundle")
+
     # --- 1. Verify SPK signature before DH (spec §2.2) -------------------
     if not peer_bundle.verify_spk_signature():
         raise CryptoError("Invalid signed prekey signature — rejecting bundle")
+
+    # --- 1b. Verify whole-bundle signature before DH ----------------------
+    if not peer_bundle.verify_bundle_signature():
+        raise CryptoError("Invalid bundle signature — rejecting bundle")
+
+    # --- 1c. Device binding + PQ signature --------------------------------
+    if not peer_bundle.verify_device_signature():
+        raise CryptoError("Invalid device signature — rejecting bundle")
+    if not peer_bundle.verify_pq_signature():
+        raise CryptoError("Invalid PQ prekey signature — rejecting bundle")
 
     # --- 2. DH computations ---------------------------------------------
     dh1 = identity_keypair.dh(peer_bundle.signed_prekey)
@@ -430,6 +540,7 @@ def x3dh_responder(
     transcript_hash_ext: bytes = bytes(32),
     our_pq_secret_key: Optional[bytes] = None,
     peer_pq_ciphertext: Optional[bytes] = None,
+    require_pq: bool = False,
 ) -> X3DHResult:
     """X3DH key agreement — responder side.
 
@@ -438,6 +549,9 @@ def x3dh_responder(
         dh2 = DH(our IK, peer EK)
         dh3 = DH(our SPK, peer EK)
         dh4 = DH(our OPK, peer EK)  [if present]
+
+    With ``require_pq=True`` a missing PQ ciphertext is a hard failure
+    instead of a silent classical downgrade (audit F-10).
     """
     if len(peer_identity) != C.X25519_PUBLIC_KEY_LENGTH:
         raise ValidationError("peer_identity must be 32 bytes")
@@ -445,6 +559,8 @@ def x3dh_responder(
         raise ValidationError("peer_ephemeral must be 32 bytes")
     _device_id_bytes(our_device_id)
     _device_id_bytes(peer_device_id)
+    if require_pq and (our_pq_secret_key is None or peer_pq_ciphertext is None):
+        raise CryptoError("PQ hybrid required but PQ material missing — refusing downgrade")
 
     # --- 1. DH computations (responder perspective) ---------------------
     dh1 = signed_prekeypair.dh(peer_identity)

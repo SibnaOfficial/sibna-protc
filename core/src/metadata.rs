@@ -55,9 +55,9 @@ pub enum PaddingError {
 /// Protects against a compromised server modifying the envelope
 /// (changing recipient, injecting messages, altering timestamps).
 ///
-/// The sender signs:
-///   SHA-512(recipient_id || payload_hex || timestamp || message_id)
-/// using their Ed25519 identity key.
+/// The sender signs the relay canonical payload (see `signing_payload`):
+/// length-prefixed recipient_id, message_id, payload_hex, sender_id,
+/// signed directly with their Ed25519 identity key.
 ///
 /// The recipient MUST verify this signature before decrypting.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -72,7 +72,7 @@ pub struct SignedEnvelope {
     pub timestamp: i64,
     /// Unique message ID
     pub message_id: String,
-    /// Ed25519 signature over SHA-512(recipient_id || payload_hex || timestamp || message_id || is_dummy)
+    /// Ed25519 signature over the relay canonical payload (see `signing_payload`)
     pub signature_hex: String,
     /// LZ4 compressed?
     pub compressed: bool,
@@ -81,16 +81,36 @@ pub struct SignedEnvelope {
 }
 
 impl SignedEnvelope {
-    /// Compute the canonical signing payload
+    /// Compute the canonical signing payload (audit M11 + cover-traffic fix).
+    ///
+    /// This MUST byte-match the relay server's canonical form
+    /// (`server/src/main.rs::send_message_handler` / `ws.rs::route_message`)
+    /// and the Python SDK (`envelope.py::_canonical_payload`):
+    ///   u64_be(len(recipient_id)) || recipient_id ||
+    ///   u64_be(len(message_id))   || message_id ||
+    ///   u64_be(len(payload_hex))  || payload_hex ||
+    ///   u64_be(len(sender_id))    || sender_id
+    /// signed directly (no pre-hash). `timestamp`, `compressed`, and
+    /// `is_dummy` are transport metadata NOT covered by the signature
+    /// (the server re-stamps `timestamp`; flipping `compressed` only causes
+    /// a receiver-side decrypt/decompress failure).
     pub fn signing_payload(&self) -> Vec<u8> {
-        use sha2::{Digest, Sha512};
-        let mut hasher = Sha512::new();
-        hasher.update(self.recipient_id.as_bytes());
-        hasher.update(self.payload_hex.as_bytes());
-        hasher.update(self.timestamp.to_le_bytes());
-        hasher.update(self.message_id.as_bytes());
-        hasher.update(&[self.is_dummy as u8]);
-        hasher.finalize().to_vec()
+        let mut out = Vec::with_capacity(
+            32 + self.recipient_id.len()
+                + self.message_id.len()
+                + self.payload_hex.len()
+                + self.sender_id.len(),
+        );
+        for field in [
+            self.recipient_id.as_bytes(),
+            self.message_id.as_bytes(),
+            self.payload_hex.as_bytes(),
+            self.sender_id.as_bytes(),
+        ] {
+            out.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            out.extend_from_slice(field);
+        }
+        out
     }
 
     /// Verify the Ed25519 signature
@@ -121,10 +141,12 @@ impl SignedEnvelope {
             .map_err(|_| EnvelopeError::SignatureInvalid)
     }
 
-    /// Check if the envelope is expired (more than 5 minutes old)
+    /// Check if the envelope is expired (more than 5 minutes old).
+    /// Uses i128 arithmetic: attacker-controlled `timestamp` values
+    /// (e.g. i64::MIN) must not overflow-panic (audit H7).
     pub fn is_expired(&self) -> bool {
-        let now = chrono::Utc::now().timestamp();
-        (now - self.timestamp).abs() > 300
+        let now = chrono::Utc::now().timestamp() as i128;
+        (now - self.timestamp as i128).abs() > 300
     }
 }
 

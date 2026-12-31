@@ -1,6 +1,8 @@
 # Rust
 **/target
-**/Cargo.lock
+# Cargo.lock is tracked: floating resolution previously pulled
+# parking_lot 0.13 (requires rustc 1.95) via tokio 1.55, breaking the
+# declared MSRV. The committed lock pins the compatible graph.
 **/*.rs.bk
 
 # IDEs

@@ -32,6 +32,7 @@ dependencies = [
     "pqcrypto>=0.3",
     "requests>=2.31",
     "aiohttp>=3.9",
+    "argon2-cffi>=23.1",
 ]
 
 [project.optional-dependencies]
@@ -68,6 +69,7 @@ line-length = 100
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q -m \"not interop\""
+asyncio_mode = "auto"
 markers = [
     "interop: cross-implementation Rust↔Python interoperability tests (require dedicated runner)",
 ]

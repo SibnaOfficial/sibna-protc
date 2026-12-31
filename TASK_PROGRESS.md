@@ -1,3 +1,5 @@
+> **SUPERSEDED (2026-12-29):** Historical task log from a different checkout (paths, test counts “146/67”, and “not a git repository” below are stale for this tree). The current verified record is [`SECURITY_AUDIT_REPORT.md`](SECURITY_AUDIT_REPORT.md). Read as history only.
+
 # SIBNA PROTOCOL SDK CONSOLIDATION — TASK PROGRESS
 
 ## Environment

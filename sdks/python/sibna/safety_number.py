@@ -1,5 +1,5 @@
 """
-Sibna Protocol v3.0.1 — Safety Numbers.
+Sibna Protocol v3.0.2 — Safety Numbers.
 
 Matches the Rust core (`core/src/safety.rs`) exactly:
 
@@ -52,6 +52,8 @@ class SafetyNumber:
     def calculate_with_extra(
         cls, our_identity: bytes, their_identity: bytes, extra_data: bytes
     ) -> "SafetyNumber":
+        if len(our_identity) != 32 or len(their_identity) != 32:
+            raise ValidationError("Identity keys must be 32 bytes")
         first, second = cls._sort(our_identity, their_identity)
         hasher = sha512(
             bytes([cls.VERSION]) + SAFETY_NUMBER_DOMAIN_EXTRA + first + second + extra_data
@@ -66,8 +68,13 @@ class SafetyNumber:
         if len(digits) != SAFETY_NUMBER_DIGIT_COUNT:
             raise ValidationError(f"Expected 80 digits, got {len(digits)}")
         fingerprint = cls._digits_to_bytes(digits)
-        # Re-canonicalize the digit string with spaces.
+        # Re-canonicalize and require an EXACT round-trip (audit F-20):
+        # groups > 65535 fold modulo 65536 when converted back to bytes,
+        # so a typed string whose canonical form differs must be rejected
+        # rather than silently canonicalizing to a different number.
         canonical = cls._bytes_to_digits(fingerprint)
+        if "".join(c for c in canonical if c.isdigit()) != digits:
+            raise ValidationError("Safety number digits are not canonical (group overflow)")
         return cls(digits=canonical, fingerprint=fingerprint)
 
     # Alias matching the Rust core API.
@@ -77,9 +84,9 @@ class SafetyNumber:
         return self.digits
 
     def formatted(self, group_size: int = 5, groups_per_line: int = 8) -> str:
-        groups = [self.digits[i : i + group_size] for i in range(0, len(self.digits), group_size)]
-        # Strip spaces from digits before re-grouping for display.
-        flat = "".join(groups)
+        # Strip spaces from digits before grouping for display (audit
+        # F-20: re-slicing the already-spaced string mangled grouping).
+        flat = self.digits.replace(" ", "")
         groups = [flat[i : i + group_size] for i in range(0, len(flat), group_size)]
         lines = []
         for i in range(0, len(groups), groups_per_line):
@@ -91,13 +98,10 @@ class SafetyNumber:
         return bytes([self.version]) + b"SB1" + self.fingerprint
 
     def verify(self, other: "SafetyNumber") -> bool:
-        """Constant-time-ish fingerprint comparison."""
-        from .crypto import hmac_sha256
+        """Constant-time fingerprint comparison."""
+        import hmac
 
-        k = b"\x00" * 32
-        a = hmac_sha256(k, self.fingerprint)
-        b = hmac_sha256(k, other.fingerprint)
-        return a == b
+        return hmac.compare_digest(self.fingerprint, other.fingerprint)
 
     def __str__(self) -> str:
         return self.formatted()

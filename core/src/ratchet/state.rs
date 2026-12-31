@@ -4,6 +4,7 @@
 //! Manages the state for the Double Ratchet algorithm with secure serialization.
 
 use super::ChainKey;
+use crate::error::ProtocolError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -171,9 +172,14 @@ impl DoubleRatchetState {
     }
 
     /// Set remote DH public key
-    pub fn set_remote_dh(&mut self, public: PublicKey) {
+    pub fn set_remote_dh(&mut self, public: PublicKey) -> Result<(), ProtocolError> {
+        // Audit C3: validate the public key (low-order/small-subgroup
+        // denylist) before storing it; a malicious header could otherwise
+        // produce a zero DH output and a predictable session key.
+        crate::crypto::validate_public_key(public.as_bytes())?;
         self.dh_remote_bytes = Some(public.as_bytes().to_vec());
         self.dh_remote = Some(public);
+        Ok(())
     }
 
     /// Restore DH keys after deserialization.
@@ -459,7 +465,7 @@ mod tests {
         assert!(state.dh_local.is_some());
 
         let public = PublicKey::from(&StaticSecret::random_from_rng(&mut rand_core::OsRng));
-        state.set_remote_dh(public);
+        state.set_remote_dh(public).unwrap();
 
         assert!(state.dh_remote_bytes.is_some());
         assert!(state.dh_remote.is_some());
@@ -473,7 +479,7 @@ mod tests {
         state.set_local_dh(secret);
 
         let public = PublicKey::from(&StaticSecret::random_from_rng(&mut rand_core::OsRng));
-        state.set_remote_dh(public);
+        state.set_remote_dh(public).unwrap();
 
         // Clear the keys
         state.dh_local = None;

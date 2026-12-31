@@ -1,3 +1,5 @@
+> **SUPERSEDED (2026-12-29):** Historical analysis snapshot. Claims below (e.g. “no source files modified”, server health “3.0.0”, group/header-encryption completeness) no longer match the repository. The current verified record is [`SECURITY_AUDIT_REPORT.md`](SECURITY_AUDIT_REPORT.md) and [`PROTOCOL_SPECIFICATION.md`](PROTOCOL_SPECIFICATION.md). Read as history only.
+
 # Sibna Repository — Analysis Summary
 
 *Analysis phase only — no source files modified.*

@@ -111,6 +111,25 @@ jobs:
       - run: cargo build -p sibna-server
       - run: cargo build -p sibna-core --no-default-features
 
+  # === MSRV 1.75 Verification ===
+  test-msrv:
+    name: MSRV 1.75 Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.75
+      - uses: Swatinem/rust-cache@v2
+      - name: Build with MSRV
+        run: |
+          cargo build -p sibna-core --features p2p,pqc,argon2,ffi
+          cargo build -p sibna-core --no-default-features
+          cargo build -p sibna-server
+      - name: Test with MSRV
+        run: |
+          cargo test -p sibna-core --lib
+          cargo test -p sibna-core --features p2p --lib p2p
+          cargo test -p sibna-core --features ffi --lib ffi
+
   # === SDK: PYTHON (sole official SDK) ===
   sdk-python:
     name: Python SDK

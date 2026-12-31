@@ -7,7 +7,8 @@
 use crate::{auth::validate_jwt, AppState};
 use axum::extract::ws::{Message, WebSocket};
 use axum::{
-    extract::{Query, State, WebSocketUpgrade},
+    extract::{State, WebSocketUpgrade},
+    http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -15,15 +16,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-/// A sender channel for pushing messages to a connected client
-pub type ClientTx = mpsc::UnboundedSender<Vec<u8>>;
+/// A sender channel for pushing messages to a connected client.
+/// Bounded (audit H4): a stalled/slow consumer must not let the relay
+/// buffer unbounded memory — senders use `try_send` and fall back to the
+/// persistent offline queue.
+pub type ClientTx = mpsc::Sender<Vec<u8>>;
 
-/// Query parameters for WebSocket upgrade
-#[derive(Deserialize)]
-pub struct WsQuery {
-    /// JWT token for authentication
-    pub token: String,
-}
+/// Maximum outbound frames buffered per connected client.
+pub const CLIENT_CHANNEL_CAPACITY: usize = 256;
 
 /// Sealed envelope routed over WebSocket
 #[derive(Serialize, Deserialize, Clone)]
@@ -68,22 +68,46 @@ pub enum WsMessage {
     WebRtc(WebRtcSignal),
 }
 
-/// Upgrade HTTP connection to WebSocket
+/// Upgrade HTTP connection to WebSocket.
+///
+/// JWT authentication is via the ``Authorization: Bearer <jwt>`` header
+/// (audit fix: tokens no longer travel in the ``?token=`` query string,
+/// which leaked them into access logs, Referer headers, and browser history).
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
-    Query(params): Query<WsQuery>,
+    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+
+    if token.is_empty() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "Missing Authorization: Bearer <jwt> header",
+        )
+            .into_response();
+    }
+
     // Validate JWT before upgrade
-    let claims = match validate_jwt(&params.token, &state.rt.jwt_secret) {
+    let claims = match validate_jwt(token, &state.rt.jwt_secret) {
         Some(c) => c,
         None => {
-            return (axum::http::StatusCode::UNAUTHORIZED, "Invalid token").into_response();
+            return (StatusCode::UNAUTHORIZED, "Invalid token").into_response();
         }
     };
 
     let identity_id = claims.sub.clone();
-    ws.on_upgrade(move |socket| handle_ws(socket, identity_id, state))
+    // Frame/message size limits (audit H4): payload_hex is capped at
+    // 20 MiB hex in route_message; cap the WS frame at 22 MiB total so a
+    // single frame cannot force a 64 MiB (Axum/tungstenite default)
+    // allocation before application validation ever runs.
+    ws.max_message_size(22 * 1024 * 1024)
+        .max_frame_size(1024 * 1024)
+        .on_upgrade(move |socket| handle_ws(socket, identity_id, state))
 }
 
 /// Handle an authenticated WebSocket connection
@@ -98,7 +122,7 @@ async fn handle_ws(socket: WebSocket, identity_id: String, state: AppState) {
     let ws_timeout = std::time::Duration::from_secs(ws_timeout_secs);
 
     let (mut sender, mut receiver) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(CLIENT_CHANNEL_CAPACITY);
 
     // Register this client
     state.rt.clients.insert(identity_id.clone(), tx.clone());
@@ -222,38 +246,19 @@ async fn route_message(state: &AppState, sender_id: &str, mut envelope: SealedEn
         return;
     }
 
-    // Validate message_id (dedup) — with INLINE TTL eviction for expired entries.
-    let dedup_key = format!("dedup:{}", envelope.message_id);
-    if let Ok(Some(existing)) = state.db.tree_dedup.get(dedup_key.as_bytes()) {
-        let existing: Vec<u8> = existing;
-        let is_expired = if existing.len() == 8 {
-            let mut b = [0u8; 8];
-            b.copy_from_slice(&existing);
-            let ts = i64::from_be_bytes(b);
-            ts < chrono::Utc::now().timestamp() - 48 * 3600
-        } else {
-            // Legacy string entries: treat as expired (prune them)
-            true
-        };
-
-        if !is_expired {
-            warn!(
-                "Duplicate message_id dropped from {}: {}",
-                sender_id.get(..16).unwrap_or(sender_id),
-                envelope.message_id
-            );
-            return;
-        }
-        // Expired entry — evict inline before re-inserting
-        state.db.tree_dedup.remove(dedup_key.as_bytes()).ok();
+    // Sender binding (audit C4): the envelope's claimed sender MUST be
+    // the authenticated JWT subject of this connection. Previously the
+    // signature was verified with the JWT subject's key while the
+    // (signed) payload contained the unauthenticated `sender_id` field,
+    // so any authenticated user could forward envelopes claiming to be
+    // from a victim.
+    if envelope.sender_id != sender_id {
+        warn!(
+            "WS_AUTH: envelope sender_id does not match JWT subject for {}",
+            sender_id.get(..16).unwrap_or(sender_id)
+        );
+        return;
     }
-    // Store insertion timestamp (binary i64) for future dedup checks.
-    let ts_bytes = chrono::Utc::now().timestamp().to_be_bytes();
-    state
-        .db
-        .tree_dedup
-        .insert(dedup_key.as_bytes(), &ts_bytes)
-        .ok();
 
     // CRYPTO: Verify Ed25519 signature from the sender.
     // The sender MUST sign a canonical payload that unambiguously encodes all fields.
@@ -344,6 +349,43 @@ async fn route_message(state: &AppState, sender_id: &str, mut envelope: SealedEn
         }
     }
 
+    // Replay dedup — AFTER signature verification (audit C4): previously
+    // the dedup entry was inserted before verification, so an attacker
+    // could poison a victim's message_id with garbage and the legitimate
+    // message would be dropped for 48h. The key is scoped by
+    // sender+recipient so namespaces cannot collide across users.
+    let dedup_key = format!(
+        "dedup:{}:{}:{}",
+        envelope.sender_id, envelope.recipient_id, envelope.message_id
+    );
+    if let Ok(Some(existing)) = state.db.tree_dedup.get(dedup_key.as_bytes()) {
+        let existing: Vec<u8> = existing;
+        let is_expired = if existing.len() == 8 {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&existing);
+            let ts = i64::from_be_bytes(b);
+            ts < chrono::Utc::now().timestamp() - 48 * 3600
+        } else {
+            // Legacy string entries: treat as expired (prune them)
+            true
+        };
+        if !is_expired {
+            warn!(
+                "Duplicate message dropped from {}: {}",
+                sender_id.get(..16).unwrap_or(sender_id),
+                envelope.message_id
+            );
+            return;
+        }
+        state.db.tree_dedup.remove(dedup_key.as_bytes()).ok();
+    }
+    let ts_bytes = chrono::Utc::now().timestamp().to_be_bytes();
+    state
+        .db
+        .tree_dedup
+        .insert(dedup_key.as_bytes(), &ts_bytes)
+        .ok();
+
     // Stamp the timestamp (server-side; ignore client-supplied value)
     envelope.timestamp = chrono::Utc::now().timestamp();
 
@@ -351,11 +393,13 @@ async fn route_message(state: &AppState, sender_id: &str, mut envelope: SealedEn
     // We ALWAYS queue the message first so it isn't lost if the live connection drops milliseconds later.
     queue_message(state, &envelope).await;
 
-    // Try to deliver immediately if recipient is online
+    // Try to deliver immediately if recipient is online (non-blocking:
+    // a full channel means a stalled client — the queued copy remains
+    // for redelivery/ACK flow).
     if let Some(recipient_tx) = state.rt.clients.get(&envelope.recipient_id) {
         match serde_json::to_vec(&WsMessage::Envelope(envelope.clone())) {
             Ok(data) => {
-                recipient_tx.send(data).ok();
+                recipient_tx.try_send(data).ok();
             }
             Err(e) => {
                 warn!(
@@ -409,7 +453,7 @@ async fn deliver_queued_messages(state: &AppState, identity_id: &str, tx: &Clien
                 if let Ok(envelope) = serde_json::from_value::<SealedEnvelope>(env_val.clone()) {
                     match serde_json::to_vec(&WsMessage::Envelope(envelope)) {
                         Ok(data) => {
-                            tx.send(data).ok();
+                            tx.try_send(data).ok();
                         }
                         Err(e) => {
                             warn!("WS_DELIVER: failed to serialise queued envelope: {}", e);
@@ -421,7 +465,7 @@ async fn deliver_queued_messages(state: &AppState, identity_id: &str, tx: &Clien
                 if let Ok(signal) = serde_json::from_value::<WebRtcSignal>(sig_val.clone()) {
                     match serde_json::to_vec(&WsMessage::WebRtc(signal)) {
                         Ok(data) => {
-                            tx.send(data).ok();
+                            tx.try_send(data).ok();
                         }
                         Err(e) => {
                             warn!("WS_DELIVER: failed to serialise queued signal: {}", e);
@@ -510,7 +554,7 @@ async fn route_webrtc(state: &AppState, sender_id: &str, mut signal: WebRtcSigna
 
     if let Some(recipient_tx) = state.rt.clients.get(&signal.recipient_id) {
         if let Ok(data) = serde_json::to_vec(&WsMessage::WebRtc(signal.clone())) {
-            if recipient_tx.send(data).is_ok() {
+            if recipient_tx.try_send(data).is_ok() {
                 return;
             }
         }

@@ -17,6 +17,8 @@ const T_PREKEYS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("prekeys")
 const T_DEDUP: TableDefinition<&[u8], &[u8]> = TableDefinition::new("dedup");
 const T_QUEUE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("queue");
 const T_CHALLENGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("challenges");
+const T_STORAGE_COUNTER: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("storage_counter");
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TableKind {
@@ -24,6 +26,7 @@ pub(crate) enum TableKind {
     Dedup,
     Queue,
     Challenges,
+    StorageCounter,
 }
 
 // ---------------------------------------------------------------------------
@@ -43,6 +46,7 @@ impl RedbTree {
             TableKind::Dedup => T_DEDUP,
             TableKind::Queue => T_QUEUE,
             TableKind::Challenges => T_CHALLENGES,
+            TableKind::StorageCounter => T_STORAGE_COUNTER,
         }
     }
 
@@ -155,6 +159,7 @@ pub struct DbState {
     pub tree_dedup: RedbTree,
     pub tree_queue: RedbTree,
     pub tree_challenges: RedbTree,
+    pub tree_storage_counter: RedbTree,
 }
 
 /// Open (or create) the redb database at `path` and ensure all four tables
@@ -171,6 +176,7 @@ pub(crate) fn open_db(
         write_txn.open_table(T_DEDUP).ok();
         write_txn.open_table(T_QUEUE).ok();
         write_txn.open_table(T_CHALLENGES).ok();
+        write_txn.open_table(T_STORAGE_COUNTER).ok();
         write_txn.commit()?;
     }
 
@@ -185,5 +191,6 @@ pub(crate) fn open_db(
         tree_dedup: make(TableKind::Dedup),
         tree_queue: make(TableKind::Queue),
         tree_challenges: make(TableKind::Challenges),
+        tree_storage_counter: make(TableKind::StorageCounter),
     })
 }

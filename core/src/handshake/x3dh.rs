@@ -4,11 +4,14 @@
 
 use crate::crypto::{constant_time_eq, X3dhKdf};
 use crate::error::{ProtocolError, ProtocolResult};
-use x25519_dalek::{PublicKey, StaticSecret};
+use x25519_dalek::{PublicKey, SharedSecret, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// X3DH key agreement result
-#[derive(Clone, Debug)]
+///
+/// Manual `Debug` (audit H9): the derived Debug printed the shared
+/// secret and raw DH outputs, leaking session key material into logs.
+#[derive(Clone)]
 pub struct X3dhResult {
     /// Shared secret
     pub shared_secret: [u8; 32],
@@ -17,6 +20,18 @@ pub struct X3dhResult {
     /// Post-Quantum Ciphertext (ML-KEM-768)
     #[cfg(feature = "pqc")]
     pub pq_ciphertext: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for X3dhResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("X3dhResult")
+            .field("shared_secret", &"<redacted>")
+            .field(
+                "dh_results",
+                &format!("<redacted x{}>", self.dh_results.len()),
+            )
+            .finish()
+    }
 }
 
 impl X3dhResult {
@@ -79,6 +94,21 @@ impl Drop for X3dhResult {
     }
 }
 
+/// Checked X25519 DH (audit C3): validates the peer public key against
+/// the low-order/small-subgroup denylist AND requires a contributory,
+/// non-zero shared secret. A malicious peer supplying low-order points
+/// must never produce a predictable (zero) DH component that flows into
+/// the session KDF.
+fn checked_dh(secret: &StaticSecret, peer_public: &PublicKey) -> ProtocolResult<SharedSecret> {
+    crate::crypto::validate_public_key(peer_public.as_bytes())
+        .map_err(|_| ProtocolError::InvalidKey)?;
+    let shared = secret.diffie_hellman(peer_public);
+    if !shared.was_contributory() || shared.as_bytes().iter().all(|&b| b == 0) {
+        return Err(ProtocolError::InvalidKey);
+    }
+    Ok(shared)
+}
+
 /// Perform X3DH key agreement (initiator)
 ///
 /// # Arguments
@@ -103,16 +133,19 @@ pub fn x3dh_initiator_v3(
     transcript_hash_ext: &[u8; 32],
 ) -> ProtocolResult<X3dhResult> {
     // DH1: Our identity + peer's signed prekey
-    let dh1 = our_identity.diffie_hellman(peer_signed_prekey);
+    let dh1 = checked_dh(our_identity, peer_signed_prekey)?;
 
     // DH2: Our ephemeral + peer's identity
-    let dh2 = our_ephemeral.diffie_hellman(peer_identity);
+    let dh2 = checked_dh(our_ephemeral, peer_identity)?;
 
     // DH3: Our ephemeral + peer's signed prekey
-    let dh3 = our_ephemeral.diffie_hellman(peer_signed_prekey);
+    let dh3 = checked_dh(our_ephemeral, peer_signed_prekey)?;
 
     // DH4: Our ephemeral + peer's one-time prekey (if available)
-    let dh4 = peer_onetime_prekey.map(|opk| our_ephemeral.diffie_hellman(opk));
+    let dh4 = match peer_onetime_prekey {
+        Some(opk) => Some(checked_dh(our_ephemeral, opk)?),
+        None => None,
+    };
 
     // Collect DH results
     let mut dh_results = vec![dh1.to_bytes(), dh2.to_bytes(), dh3.to_bytes()];
@@ -243,16 +276,19 @@ pub fn x3dh_responder_v3(
     transcript_hash_ext: &[u8; 32],
 ) -> ProtocolResult<X3dhResult> {
     // DH1: Our signed prekey + peer's identity
-    let dh1 = our_signed_prekey.diffie_hellman(peer_identity);
+    let dh1 = checked_dh(our_signed_prekey, peer_identity)?;
 
     // DH2: Our identity + peer's ephemeral
-    let dh2 = our_identity.diffie_hellman(peer_ephemeral);
+    let dh2 = checked_dh(our_identity, peer_ephemeral)?;
 
     // DH3: Our signed prekey + peer's ephemeral
-    let dh3 = our_signed_prekey.diffie_hellman(peer_ephemeral);
+    let dh3 = checked_dh(our_signed_prekey, peer_ephemeral)?;
 
     // DH4: Our one-time prekey + peer's ephemeral (if available)
-    let dh4 = our_onetime_prekey.map(|opk| opk.diffie_hellman(peer_ephemeral));
+    let dh4 = match our_onetime_prekey {
+        Some(opk) => Some(checked_dh(opk, peer_ephemeral)?),
+        None => None,
+    };
 
     // Collect DH results
     let mut dh_results = vec![dh1.to_bytes(), dh2.to_bytes(), dh3.to_bytes()];
@@ -359,8 +395,8 @@ pub fn verify_shared_secret(a: &X3dhResult, b: &X3dhResult) -> bool {
     constant_time_eq(&a.shared_secret, &b.shared_secret)
 }
 
-/// X3DH session keys derived from shared secret
-#[derive(Clone, Debug)]
+/// X3DH session keys derived from shared secret (manual Debug — audit H9).
+#[derive(Clone)]
 pub struct X3dhSessionKeys {
     /// Encryption key for sending
     pub sending_key: [u8; 32],
@@ -370,6 +406,20 @@ pub struct X3dhSessionKeys {
     pub auth_key: [u8; 32],
     /// Additional keys for future use
     pub extra_keys: Vec<[u8; 32]>,
+}
+
+impl std::fmt::Debug for X3dhSessionKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("X3dhSessionKeys")
+            .field("sending_key", &"<redacted>")
+            .field("receiving_key", &"<redacted>")
+            .field("auth_key", &"<redacted>")
+            .field(
+                "extra_keys",
+                &format!("<redacted x{}>", self.extra_keys.len()),
+            )
+            .finish()
+    }
 }
 
 impl X3dhSessionKeys {

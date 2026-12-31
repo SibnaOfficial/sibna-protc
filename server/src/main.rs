@@ -28,7 +28,7 @@ mod ws;
 use db::DbState;
 
 use axum::{
-    extract::{ConnectInfo, FromRef, Path, State},
+    extract::{ConnectInfo, FromRef, Path, Query, State},
     http::{Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -42,7 +42,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tower_http::{
-    cors::{Any, CorsLayer},
+    cors::{AllowOrigin, CorsLayer},
     limit::RequestBodyLimitLayer,
     trace::TraceLayer,
 };
@@ -127,13 +127,17 @@ pub async fn run_server(
     let db_state = Arc::new(db::open_db(&db_path)?);
     eprintln!("DEBUG: redb opened at {}", db_path);
 
-    // JWT secret
-    // : In production, a missing JWT secret is a fatal misconfiguration.
-    // An ephemeral secret invalidates all active sessions on every restart (implicit DoS)
-    // and indicates the deployment was not properly secured.
-    // Set SIBNA_ENV=production to enforce this. In development/test, a warning suffices.
-    let is_production = std::env::var("SIBNA_ENV")
-        .map(|v| v.to_lowercase() == "production")
+    // JWT secret — FAIL CLOSED (audit H6).
+    //
+    // A short or missing secret must never silently degrade security:
+    // a guessable secret allows universal token forgery. The server now
+    // refuses to start unless SIBNA_JWT_SECRET is set to >= 32 bytes of
+    // high-entropy material, with one explicit escape hatch for local
+    // development: SIBNA_ALLOW_EPHEMERAL_SECRET=1 generates a random
+    // per-boot secret (all sessions invalidated on restart — acceptable
+    // for a throwaway dev instance, never for a deployed relay).
+    let allow_ephemeral = std::env::var("SIBNA_ALLOW_EPHEMERAL_SECRET")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
     let jwt_secret = Arc::new(match std::env::var("SIBNA_JWT_SECRET") {
@@ -141,27 +145,26 @@ pub async fn run_server(
         Ok(short) => {
             tracing::error!(
                 "SIBNA_JWT_SECRET is set but too short ({} chars, minimum 32). \
-                     Use a cryptographically random 64-char hex string.",
+                 Refusing to start — generate a cryptographically random secret, \
+                 e.g.: openssl rand -hex 32",
                 short.len()
             );
-            if is_production {
-                return Err("SIBNA_JWT_SECRET too short — refusing to start in production".into());
-            }
-            warn!("Using short JWT secret in non-production mode — DO NOT use in production");
-            short
+            return Err("SIBNA_JWT_SECRET too short (minimum 32 bytes) — refusing to start".into());
         }
         Err(_) => {
-            if is_production {
+            if !allow_ephemeral {
                 tracing::error!(
-                    "SIBNA_JWT_SECRET is not set. Refusing to start in production. \
-                         Generate a secret with: openssl rand -hex 32"
+                    "SIBNA_JWT_SECRET is not set. Refusing to start (fail-closed). \
+                     Generate a secret with: openssl rand -hex 32 \
+                     For a local throwaway dev instance only, set \
+                     SIBNA_ALLOW_EPHEMERAL_SECRET=1."
                 );
-                return Err("SIBNA_JWT_SECRET not set — refusing to start in production".into());
+                return Err("SIBNA_JWT_SECRET not set — refusing to start (fail-closed)".into());
             }
             warn!(
-                "SIBNA_JWT_SECRET not set — generating ephemeral secret. \
-                     ALL SESSIONS WILL BE INVALIDATED ON RESTART. \
-                     Set SIBNA_ENV=production to prevent this."
+                "SIBNA_JWT_SECRET not set and SIBNA_ALLOW_EPHEMERAL_SECRET=1 — \
+                 generating ephemeral secret. ALL SESSIONS WILL BE INVALIDATED \
+                 ON RESTART. Never use this mode for a deployed relay."
             );
             hex::encode(random_bytes_32())
         }
@@ -197,8 +200,20 @@ pub async fn run_server(
 
     limiter.add_limit("prekey_upload".to_string(), prekey_limit.clone());
     limiter.add_limit("prekey_fetch".to_string(), prekey_limit.clone());
-    limiter.add_limit("auth_challenge".to_string(), prekey_limit.clone());
-    limiter.add_limit("auth_prove".to_string(), prekey_limit.clone());
+    // Auth endpoints get a dedicated strict limit (audit H5): challenge/
+    // prove are pre-authentication and must not share the lax prekey
+    // budget (500/s, 5000/min), which a distributed attacker could use
+    // to enumerate identities or exhaust challenge storage.
+    let auth_limit = sibna_core::rate_limit::OperationLimit {
+        max_per_second: 30,
+        max_per_minute: 600,
+        max_per_hour: 5_000,
+        max_per_day: 20_000,
+        cooldown: Duration::from_millis(500),
+        burst_size: 60,
+    };
+    limiter.add_limit("auth_challenge".to_string(), auth_limit.clone());
+    limiter.add_limit("auth_prove".to_string(), auth_limit);
     limiter.add_limit("message_send".to_string(), prekey_limit.clone());
     // Inbox polling is a read-heavy operation that should be stricter than
     // message sending and prekey operations. A dedicated limit ensures
@@ -240,23 +255,64 @@ pub async fn run_server(
         .route("/v1/prekeys/upload", post(upload_prekey_handler))
         .route("/v1/prekeys/:user_id", get(fetch_prekey_handler))
         .route("/v1/prekeys/:user_id", delete(delete_prekey_handler))
+        .route("/v1/storage/anchor", post(storage_anchor_push_handler))
+        .route("/v1/storage/anchor", get(storage_anchor_fetch_handler))
         .layer(middleware::from_fn_with_state(state.clone(), ip_rate_limit));
 
-    let app = Router::new()
+    // CORS (audit M1): the relay API is consumed by native/desktop/IoT
+    // clients that do not need CORS at all. Default is NO CORS headers.
+    // Browser deployments must opt in with an explicit origin allowlist
+    // via SIBNA_CORS_ORIGINS (comma-separated, e.g.
+    // "https://app.example.com"). Wildcard CORS let any website call the
+    // unauthenticated-ish endpoints (notably prekey fetch) from a
+    // victim's browser.
+    let cors_layer = match std::env::var("SIBNA_CORS_ORIGINS") {
+        Ok(list) if !list.trim().is_empty() => {
+            let origins: Vec<axum::http::HeaderValue> = list
+                .split(',')
+                .filter_map(|o| {
+                    let o = o.trim();
+                    if o.is_empty() || o == "*" {
+                        None
+                    } else {
+                        o.parse().ok()
+                    }
+                })
+                .collect();
+            if origins.is_empty() {
+                None
+            } else {
+                warn!("CORS enabled for {} configured origin(s)", origins.len());
+                Some(
+                    CorsLayer::new()
+                        .allow_origin(AllowOrigin::list(origins))
+                        .allow_headers([
+                            axum::http::header::AUTHORIZATION,
+                            axum::http::header::CONTENT_TYPE,
+                        ])
+                        .allow_methods([
+                            axum::http::Method::GET,
+                            axum::http::Method::POST,
+                            axum::http::Method::DELETE,
+                        ]),
+                )
+            }
+        }
+        _ => None,
+    };
+
+    let mut app = Router::new()
         .route("/health", get(health_handler))
         .route("/v1/messages/send", post(send_message_handler))
         .route("/v1/messages/inbox", get(inbox_handler))
         .route("/ws", get(ws::ws_handler))
         .merge(protected)
         .layer(TraceLayer::new_for_http())
-        .layer(RequestBodyLimitLayer::new(21 * 1024 * 1024)) // 21 MB to allow for large-test payloads
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_headers(Any)
-                .allow_methods(Any),
-        )
-        .with_state(state.clone());
+        .layer(RequestBodyLimitLayer::new(21 * 1024 * 1024)); // 21 MB to allow for large-test payloads
+    if let Some(cors) = cors_layer {
+        app = app.layer(cors);
+    }
+    let app = app.with_state(state.clone());
 
     // Pruning Task
     {
@@ -434,6 +490,22 @@ async fn upload_prekey_handler(
         return (StatusCode::BAD_REQUEST, format!("Invalid bundle: {:?}", e)).into_response();
     }
 
+    // Identity binding (audit H2): the bundle's Ed25519 identity key must
+    // match the authenticated JWT subject. Without this, any account
+    // could replay another user's captured signed bundle and resurrect
+    // consumed one-time prekeys. (Verified: the Rust bundle parser reads
+    // identity_key/root_identity_key correctly for Python-generated
+    // bundles; the earlier false rejections were a test-harness identity
+    // mismatch, now fixed in the Python integration tests.)
+    let claimed_identity = hex::decode(&claims.sub).unwrap_or_default();
+    if bundle.identity_key.as_slice() != claimed_identity.as_slice() {
+        return (
+            StatusCode::FORBIDDEN,
+            "Bundle identity key does not match authenticated JWT subject",
+        )
+            .into_response();
+    }
+
     let root_id = hex::encode(&bundle.root_identity_key);
     let db_key = if payload.is_last_resort.unwrap_or(false) {
         format!("prekey_resort:{}", root_id)
@@ -483,10 +555,22 @@ struct FetchPrekeyResponse {
 async fn fetch_prekey_handler(
     Path(root_id): Path<String>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    AuthUser(claims): AuthUser,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
-    if let Err(r) = enforce_rate_limit(&state.rt.limiter, "prekey_fetch", &addr, &root_id) {
+    // Authentication required (audit C1): the previous unauthenticated
+    // endpoint let anyone who knew a victim's public identity fetch AND
+    // permanently delete all of the victim's one-time prekeys
+    // (prekey-starvation DoS). Bundles themselves are public signed data,
+    // so any *authenticated* user may fetch a peer bundle to initiate a
+    // session — but consumption is now one bundle per request and the
+    // rate limit is keyed by the caller, not the victim.
+    if let Err(r) = enforce_rate_limit(&state.rt.limiter, "prekey_fetch", &addr, &claims.sub) {
         return r;
+    }
+    // Validate the requested identity format before using it as a DB prefix.
+    if root_id.len() != 64 || !root_id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return (StatusCode::BAD_REQUEST, "Invalid user_id format").into_response();
     }
 
     let prefix = format!("{}:", root_id);
@@ -495,14 +579,24 @@ async fn fetch_prekey_handler(
     let mut fetched_bundles_hex = Vec::new();
     let mut keys_to_delete = Vec::new();
 
-    // 1. Try fetching standard One-Time Prekeys
-    for (key, bundle_bytes) in state.db.tree_prekeys.scan_prefix(prefix.as_bytes()) {
+    // 1. Fetch at most ONE standard One-Time PreKey per request, and
+    // claim (delete) only that bundle. Returning/deleting the whole
+    // prefix let a single request drain every prekey the victim had.
+    if let Some((key, bundle_bytes)) = state
+        .db
+        .tree_prekeys
+        .scan_prefix(prefix.as_bytes())
+        .into_iter()
+        .next()
+    {
+        keys_to_delete.push(key);
         if let Ok(bundle) = sibna_core::handshake::PreKeyBundle::from_bytes(&bundle_bytes) {
             if bundle.validate().is_ok() {
                 fetched_bundles_hex.push(hex::encode(&bundle_bytes));
             }
         }
-        keys_to_delete.push(key);
+        // Invalid/expired stored bundle: claimed for deletion above
+        // without being returned.
     }
 
     // 2. PILLAR 2: If no one-time keys are available, fallback to Last Resort Key
@@ -516,7 +610,7 @@ async fn fetch_prekey_handler(
                     using_resort = true;
                     info!(
                         "WARN: PreKey starvation for {} — using Last Resort Key!",
-                        &root_id[..16]
+                        root_id.get(..16).unwrap_or(&root_id)
                     );
                     // We DO NOT add it to keys_to_delete. It persists forever.
                 }
@@ -537,7 +631,7 @@ async fn fetch_prekey_handler(
         info!(
             "Fetched {} One-Time PreKey(s) and compacted for {}",
             fetched_bundles_hex.len(),
-            &root_id[..16]
+            root_id.get(..16).unwrap_or(&root_id)
         );
     }
 
@@ -581,6 +675,103 @@ async fn delete_prekey_handler(
         StatusCode::OK.into_response()
     } else {
         StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+/// Storage Anchor — External Monotonic Sequence Anchor
+/// 
+/// Provides an external freshness anchor for rollback protection.
+/// The server stores the latest sequence number per (user_id, device_id).
+/// Clients MUST push their sequence number on every storage save.
+/// On load, clients MUST fetch and verify against the server.
+#[derive(Deserialize)]
+struct StorageAnchorPushRequest {
+    /// User identity key (Ed25519 public, hex)
+    user_id: String,
+    /// Device ID (u64, decimal)
+    device_id: u64,
+    /// Monotonic sequence number
+    sequence_number: u64,
+}
+
+/// Response for storage anchor fetch
+#[derive(Serialize)]
+struct StorageAnchorFetchResponse {
+    /// Stored sequence number (if any)
+    sequence_number: Option<u64>,
+}
+
+/// Push the latest storage sequence number to the server anchor.
+async fn storage_anchor_push_handler(
+    AuthUser(claims): AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<StorageAnchorPushRequest>,
+) -> impl IntoResponse {
+    // Verify the caller owns the identity
+    if claims.sub != req.user_id {
+        return (
+            StatusCode::FORBIDDEN,
+            "Cannot push anchor for another user",
+        )
+            .into_response();
+    }
+
+    // Device ID must match one of the user's linked devices
+    // For simplicity, we accept any device_id but in production
+    // you would verify against the device linking table.
+    // TODO: Add device_id verification when device linking is implemented.
+
+    let key = format!("{}:{}", req.user_id, req.device_id);
+    let value = req.sequence_number.to_le_bytes();
+
+    match state.db.tree_storage_counter.insert(key.as_bytes(), value.as_ref()) {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(e) => {
+            tracing::error!("Failed to store storage anchor: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Failed to store anchor").into_response()
+        }
+    }
+}
+
+/// Fetch the latest stored sequence number from the server anchor.
+async fn storage_anchor_fetch_handler(
+    Path(user_id): Path<String>,
+    AuthUser(claims): AuthUser,
+    State(state): State<AppState>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    // Verify the caller owns the identity (or is fetching their own)
+    if claims.sub != user_id {
+        return (
+            StatusCode::FORBIDDEN,
+            "Cannot fetch anchor for another user",
+        )
+            .into_response();
+    }
+
+    let device_id = params
+        .get("device_id")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let key = format!("{}:{}", user_id, device_id);
+
+    match state.db.tree_storage_counter.get(key.as_bytes()) {
+        Ok(Some(bytes)) if bytes.len() == 8 => {
+            let seq = u64::from_le_bytes(bytes.try_into().unwrap_or([0u8; 8]));
+            Json(StorageAnchorFetchResponse {
+                sequence_number: Some(seq),
+            })
+            .into_response()
+        }
+        Ok(_) => Json(StorageAnchorFetchResponse {
+            sequence_number: None,
+        })
+        .into_response(),
+        Err(e) => {
+            tracing::error!("Failed to fetch storage anchor: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch anchor").into_response()
+        }
     }
 }
 
@@ -699,6 +890,34 @@ async fn send_message_handler(
         }
     }
 
+    // Replay dedup (audit H1/C4) — checked and inserted only AFTER the
+    // signature has verified, and scoped by sender+recipient+message so
+    // one user cannot poison another user's message_id namespace.
+    let dedup_key = format!(
+        "dedup:{}:{}:{}",
+        req.sender_id, req.recipient_id, message_id
+    );
+    if let Ok(Some(existing)) = state.db.tree_dedup.get(dedup_key.as_bytes()) {
+        let existing: Vec<u8> = existing;
+        let expired = if existing.len() == 8 {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&existing);
+            i64::from_be_bytes(b) < chrono::Utc::now().timestamp() - 48 * 3600
+        } else {
+            true
+        };
+        if !expired {
+            return (StatusCode::CONFLICT, "Duplicate message_id").into_response();
+        }
+        state.db.tree_dedup.remove(dedup_key.as_bytes()).ok();
+    }
+    let ts_bytes = chrono::Utc::now().timestamp().to_be_bytes();
+    state
+        .db
+        .tree_dedup
+        .insert(dedup_key.as_bytes(), &ts_bytes)
+        .ok();
+
     let timestamp = chrono::Utc::now().timestamp();
 
     let envelope = ws::SealedEnvelope {
@@ -714,7 +933,7 @@ async fn send_message_handler(
     // Try to push to connected WebSocket client
     if let Some(client_tx) = state.rt.clients.get(&envelope.recipient_id) {
         if let Ok(data) = serde_json::to_vec(&ws::WsMessage::Envelope(envelope.clone())) {
-            if client_tx.send(data).is_ok() {
+            if client_tx.try_send(data).is_ok() {
                 info!("Message delivered live to {}", &envelope.recipient_id[..16]);
                 return StatusCode::OK.into_response();
             }

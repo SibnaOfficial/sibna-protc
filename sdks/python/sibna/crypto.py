@@ -1,5 +1,5 @@
 """
-Sibna Protocol v3.0.1 — Cryptographic primitives (pure Python).
+Sibna Protocol v3.0.2 — Cryptographic primitives (pure Python).
 
 Implements the primitives required by the Sibna Protocol using maintained,
 audited libraries only:
@@ -264,7 +264,15 @@ class X25519KeyPair:
         return self.private_key_bytes
 
     def dh(self, remote_public: bytes) -> bytes:
-        """X25519 DH -> 32-byte shared secret. Rejects low-order points."""
+        """X25519 DH -> 32-byte shared secret. Rejects low-order points.
+
+        Hardening (audit F-16): beyond the 8 canonical low-order encodings,
+        non-canonical encodings are rejected too — any u-coordinate >= p
+        (2^255-19) or with the top bit set is not a canonical field element
+        encoding and must never be fed to DH. The DH output itself is also
+        checked for all-zero (non-contributory output) rather than relying
+        solely on the backend to raise.
+        """
         if len(remote_public) != C.X25519_PUBLIC_KEY_LENGTH:
             raise ValidationError(
                 f"Remote public key must be {C.X25519_PUBLIC_KEY_LENGTH} bytes, "
@@ -272,8 +280,16 @@ class X25519KeyPair:
             )
         if remote_public in LOW_ORDER_POINTS:
             raise CryptoError("Rejecting low-order X25519 public key")
+        # Reject non-canonical encodings: u >= p or top bit set.
+        u = int.from_bytes(remote_public, "little")
+        _P = (1 << 255) - 19
+        if u >= _P:
+            raise CryptoError("Rejecting non-canonical X25519 public key (u >= p)")
         remote = X25519PublicKey.from_public_bytes(remote_public)
-        return self._private.exchange(remote)
+        shared = self._private.exchange(remote)
+        if len(shared) != C.KEY_LENGTH or shared == bytes(C.KEY_LENGTH):
+            raise CryptoError("Rejecting non-contributory X25519 output")
+        return shared
 
     @classmethod
     def generate(cls) -> "X25519KeyPair":

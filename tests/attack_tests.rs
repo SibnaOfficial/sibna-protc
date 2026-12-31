@@ -83,7 +83,7 @@ async fn run_all_security_audits() {
     let mut server = std::process::Command::new(&test_bin)
         .env("PORT", port.to_string())
         .env("SIBNA_DB_PATH", &test_db_path)
-        .env("SIBNA_JWT_SECRET", "test_secret_for_audit_only")
+        .env("SIBNA_JWT_SECRET", "test-secret-for-audit-only-0123456789")
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())
         .spawn()
@@ -132,9 +132,12 @@ async fn run_all_security_audits() {
             .to_string();
         let challenge_bytes = hex::decode(&challenge_hex).unwrap();
 
-        // Step 1b: Sign the challenge with Alice's identity key
+        // Step 1b: Sign the domain-separated challenge payload
+        // (SibnaAuthChallenge_v1\0 || challenge) with Alice's identity key.
         let alice_identity = ctx_alice.get_identity().unwrap();
-        let sig = alice_identity.sign(&challenge_bytes).unwrap();
+        let mut alice_payload = b"SibnaAuthChallenge_v1\x00".to_vec();
+        alice_payload.extend_from_slice(&challenge_bytes);
+        let sig = alice_identity.sign(&alice_payload).unwrap();
         let prove_res = client
             .post(format!("{}/v1/auth/prove", server_url))
             .json(&json!({
@@ -217,6 +220,7 @@ async fn run_all_security_audits() {
         let alice_id = hex::encode(&alice_bundle[..32]);
         let res_ok = client
             .get(format!("{}/v1/prekeys/{}", server_url, alice_id))
+            .bearer_auth(&alice_jwt)
             .send()
             .await
             .unwrap();
@@ -227,6 +231,7 @@ async fn run_all_security_audits() {
         );
         let res_reuse = client
             .get(format!("{}/v1/prekeys/{}", server_url, alice_id))
+            .bearer_auth(&alice_jwt)
             .send()
             .await
             .unwrap();
@@ -368,7 +373,9 @@ async fn run_all_security_audits() {
         let bob_jwt = if !bob_challenge_hex.is_empty() {
             let bob_challenge_bytes = hex::decode(&bob_challenge_hex).unwrap_or_default();
             let bob_identity = ctx_bob.get_identity().unwrap();
-            let bob_sig = bob_identity.sign(&bob_challenge_bytes).unwrap();
+            let mut bob_payload = b"SibnaAuthChallenge_v1\x00".to_vec();
+            bob_payload.extend_from_slice(&bob_challenge_bytes);
+            let bob_sig = bob_identity.sign(&bob_payload).unwrap();
             let bob_prove_res = client
                 .post(format!("{}/v1/auth/prove", server_url))
                 .json(&json!({

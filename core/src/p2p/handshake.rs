@@ -31,9 +31,7 @@
 //! All `P2pMsg` frames are encoded with `bincode` then framed by the
 //! length-delimited codec in `transport.rs`.
 
-use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
@@ -41,6 +39,7 @@ use super::{P2pError, P2pResult};
 use crate::{
     handshake::{HandshakeRole, PreKeyBundle},
     keystore::IdentityKeyPair,
+    p2p::wire::{encode_msg, decode_msg, P2pMsg, MSG_HELLO, MSG_BUNDLE, MSG_ENVELOPE, MSG_OK, MSG_ERROR, PROTOCOL_VERSION},
     ratchet::DoubleRatchetSession,
     Config,
 };
@@ -73,7 +72,7 @@ impl Default for P2pHandshakeConfig {
 
 // ── Stealth Handshake Structs (Internal) ──────────────────────────────────
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct StealthBundle {
     responder_ed25519_pub: [u8; 32],
     responder_x25519_pub: [u8; 32],
@@ -81,7 +80,7 @@ struct StealthBundle {
     bundle_bytes: Vec<u8>,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct StealthEnvelope {
     initiator_ed25519_pub: [u8; 32],
     initiator_x25519_pub: [u8; 32],
@@ -90,62 +89,13 @@ struct StealthEnvelope {
     onetime_prekey_used: Option<[u8; 32]>,
     #[cfg(feature = "pqc")]
     pq_ciphertext: Option<Vec<u8>>,
-}
-
-// ── Wire messages ──────────────────────────────────────────────────────────
-
-/// All messages exchanged during a P2P handshake. Encoded with `bincode`.
-#[derive(Serialize, Deserialize, Debug)]
-pub(crate) enum P2pMsg {
-    /// Step 1 (Initiator → Responder): announce ephemeral public key and device ID.
-    Hello {
-        /// Protocol wire version byte
-        version: u8,
-        /// Initiator's ephemeral X25519 public key (used for BOTH transport and X3DH)
-        ephemeral_pub: [u8; 32],
-        /// Initiator's device ID (to prevent state collision)
-        initiator_device_id: [u8; 16],
-    },
-    /// Step 2 (Responder → Initiator): provide encrypted bundle.
-    Bundle {
-        /// Responder's ephemeral X25519 public key (used for BOTH transport and X3DH)
-        ephemeral_pub: [u8; 32],
-        /// AEAD encrypted `StealthBundle` payload
-        encrypted_bundle: Vec<u8>,
-    },
-    /// Step 3 (Initiator → Responder): provide encrypted envelope.
-    Envelope {
-        /// AEAD encrypted `StealthEnvelope` payload
-        encrypted_envelope: Vec<u8>,
-    },
-    /// Step 4 (Responder → Initiator): confirm that handshake is complete.
-    Ok {
-        /// AEAD encrypted confirm signal
-        encrypted_ok: Vec<u8>,
-    },
-    /// Error signal.
-    Error { reason: String },
+    /// Ed25519 signature over the envelope contents (excluding this field)
+    /// Domain: "SibnaStealthEnvelope_v1"
+    #[serde(with = "crate::crypto::serde_helpers::ed25519_sig")]
+    pub envelope_signature: Option<[u8; 64]>,
 }
 
 use crate::crypto::{CryptoHandler, SimpleKdf};
-
-/// Bumped on any breaking wire-format change.
-/// v4: single ephemeral key, X3DH-aligned transcript (SIBNA-2026-030)
-const P2P_PROTOCOL_VERSION: u8 = 4;
-
-// ── Serialisation & Handshake Crypto ───────────────────────────────────────
-
-pub(crate) fn encode_msg(msg: &P2pMsg) -> P2pResult<Bytes> {
-    bincode::serde::encode_to_vec(msg, bincode::config::legacy())
-        .map(Bytes::from)
-        .map_err(|e| P2pError::Framing(e.to_string()))
-}
-
-pub(crate) fn decode_msg(bytes: &[u8]) -> P2pResult<P2pMsg> {
-    bincode::serde::decode_from_slice(bytes, bincode::config::legacy())
-        .map(|(v, _)| v)
-        .map_err(|e| P2pError::InvalidMessage(e.to_string()))
-}
 
 /// Derive a transient key for protecting the handshake identity exchange.
 ///
@@ -193,6 +143,39 @@ fn build_transcript(
     hasher.finalize()
 }
 
+/// Build the signing payload for StealthEnvelope.
+/// Domain-separated: "SibnaStealthEnvelope_v1" || envelope_contents_without_signature
+fn build_stealth_envelope_signing_payload(envelope: &StealthEnvelope) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"SibnaStealthEnvelope_v1");
+    payload.extend_from_slice(&envelope.initiator_ed25519_pub);
+    payload.extend_from_slice(&envelope.initiator_x25519_pub);
+    payload.extend_from_slice(&envelope.initiator_device_id);
+    payload.extend_from_slice(&envelope.signed_prekey_used);
+    if let Some(opk) = &envelope.onetime_prekey_used {
+        payload.push(1);
+        payload.extend_from_slice(opk);
+    } else {
+        payload.push(0);
+    }
+    #[cfg(feature = "pqc")]
+    {
+        if let Some(pq_ct) = &envelope.pq_ciphertext {
+            payload.push(1);
+            payload.extend_from_slice(&(pq_ct.len() as u32).to_le_bytes());
+            payload.extend_from_slice(pq_ct);
+        } else {
+            payload.push(0);
+        }
+    }
+    #[cfg(not(feature = "pqc"))]
+    {
+        // For compatibility, always add a tag (0 = no PQ)
+        payload.push(0);
+    }
+    payload
+}
+
 // ── Initiator side ─────────────────────────────────────────────────────────
 
 /// Run the **initiator** (Alice) side of the P2P handshake.
@@ -216,7 +199,7 @@ pub async fn initiator_handshake(
 
         stream
             .send(encode_msg(&P2pMsg::Hello {
-                version: P2P_PROTOCOL_VERSION,
+                version: PROTOCOL_VERSION,
                 ephemeral_pub: *alice_ephemeral_pub.as_bytes(),
                 initiator_device_id: our_device_id,
             })?)
@@ -293,6 +276,21 @@ pub async fn initiator_handshake(
             }
         }
 
+        // Cross-check stealth identity fields against the signed bundle
+        // (audit C2): a transport MITM must not be able to claim the
+        // expected Ed25519 identity in stealth metadata while presenting
+        // its own bundle, nor substitute its X25519 identity key.
+        if stealth_bundle.responder_ed25519_pub != bundle.identity_key {
+            return Err(P2pError::Handshake(
+                "stealth responder identity does not match signed bundle identity".into(),
+            ));
+        }
+        if stealth_bundle.responder_x25519_pub != bundle.x25519_identity_key {
+            return Err(P2pError::Handshake(
+                "stealth responder X25519 identity does not match signed bundle".into(),
+            ));
+        }
+
         // ── Transcript Binding (X3DH-aligned) ─────────────────────────
         // Use the SAME construction as x3dh_initiator_v3 internal transcript.
         let transcript_hash = build_transcript(
@@ -345,7 +343,7 @@ pub async fn initiator_handshake(
         .map_err(|e| P2pError::Handshake(format!("x3dh_initiator: {:?}", e)))?;
 
         // ── 3. Send Envelope (Encrypted) ───────────────────────────────
-        let stealth_envelope = StealthEnvelope {
+        let mut stealth_envelope = StealthEnvelope {
             initiator_ed25519_pub: identity.ed25519_public,
             initiator_x25519_pub: identity.x25519_public,
             initiator_device_id: our_device_id,
@@ -353,7 +351,13 @@ pub async fn initiator_handshake(
             onetime_prekey_used: bundle.onetime_prekey,
             #[cfg(feature = "pqc")]
             pq_ciphertext: x3dh_result.pq_ciphertext.take(),
+            envelope_signature: None,
         };
+        // Sign the envelope contents (excluding signature field)
+        let envelope_signing_payload = build_stealth_envelope_signing_payload(&stealth_envelope);
+        let signature = identity.sign(&envelope_signing_payload)?;
+        stealth_envelope.envelope_signature = Some(signature);
+        
         let envelope_payload =
             bincode::serde::encode_to_vec(&stealth_envelope, bincode::config::legacy())
                 .map_err(|e| P2pError::Framing(e.to_string()))?;
@@ -449,7 +453,7 @@ pub async fn responder_handshake(
                 ephemeral_pub,
                 initiator_device_id,
             } => {
-                if version != P2P_PROTOCOL_VERSION {
+                if version != PROTOCOL_VERSION {
                     return Err(P2pError::Handshake("version mismatch".into()));
                 }
                 let pub_key = PublicKey::from(ephemeral_pub);
@@ -523,6 +527,38 @@ pub async fn responder_handshake(
             bincode::serde::decode_from_slice(&envelope_payload, bincode::config::legacy())
                 .map(|(v, _)| v)
                 .map_err(|e| P2pError::Handshake(format!("malformed stealth envelope: {}", e)))?;
+
+        // Enforce expected initiator identity when configured (audit C2:
+        // the responder previously never checked it).
+        if let Some(ref expected) = handshake_cfg.expected_peer_identity {
+            if stealth_envelope.initiator_ed25519_pub != *expected {
+                return Err(P2pError::Handshake(
+                    "initiator identity mismatch: expected pinned peer".into(),
+                ));
+            }
+        }
+
+        // Verify StealthEnvelope Ed25519 signature (prevents MITM modification of identity fields)
+        // The signature is made by the initiator using its private key, so we verify
+        // using the initiator's public key from the envelope.
+        if let Some(sig) = stealth_envelope.envelope_signature {
+            let expected_payload = build_stealth_envelope_signing_payload(&stealth_envelope);
+            let sig_bytes: [u8; 64] = sig;
+            // Verify using initiator's Ed25519 public key
+            let initiator_verify_key = ed25519_dalek::VerifyingKey::from_bytes(
+                &stealth_envelope.initiator_ed25519_pub,
+            ).map_err(|_| P2pError::Handshake("Invalid initiator Ed25519 public key".into()))?;
+            let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
+            if !initiator_verify_key.verify_strict(&expected_payload, &signature).is_ok() {
+                return Err(P2pError::Handshake(
+                    "StealthEnvelope signature verification failed".into(),
+                ));
+            }
+        } else {
+            return Err(P2pError::Handshake(
+                "StealthEnvelope missing signature".into(),
+            ));
+        }
 
         // ── Transcript Binding (X3DH-aligned) ─────────────────────────
         // Use the SAME construction as x3dh_responder_v3 internal transcript.

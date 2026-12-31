@@ -3,7 +3,7 @@
 //! The `HybridRouter` coordinates between P2P direct transport and
 //! Server-based relay transport. It implements a "P2P-first" policy.
 //!
-//! # Security Hardening Applied (v3.0.1 Fortress)
+//! # Security Hardening Applied (v3.0.2 Fortress)
 //!
 //! | ID  | Severity | Description                                              | Status |
 //! |-----|----------|----------------------------------------------------------|--------|
@@ -16,7 +16,7 @@
 //! | F-07| MEDIUM   | No peer-address validation before connecting             | ✅     |
 //! | F-08| MEDIUM   | Cover-traffic delay uses uniform distribution            | ✅     |
 //!
-//! All findings F-01 through F-08 have been resolved in v3.0.1.
+//! All findings F-01 through F-08 have been resolved in v3.0.2.
 //! NOTE on original finding #3 (Signature Verification):
 //! The `is_dummy` field IS already included in `signing_payload()` in
 //! `metadata.rs` (line 121: `hasher.update(&[self.is_dummy as u8])`).
@@ -345,6 +345,10 @@ impl HybridRouter {
             ProtocolError::InternalError
         })?;
 
+        // Authenticated relay access (JWT via challenge-response). The
+        // envelope signature and the JWT identity are the same keypair.
+        relay.ensure_authenticated(&identity).await?;
+
         let mut sig_env = crate::metadata::SignedEnvelope {
             recipient_id: hex::encode(recipient_id),
             payload_hex: hex::encode(ciphertext),
@@ -457,9 +461,9 @@ impl HybridRouter {
             ProtocolError::InternalError
         })?;
 
-        // VERIFIED: is_dummy IS included in signing_payload() — see metadata.rs
-        // line 121: `hasher.update(&[self.is_dummy as u8])`.
-        // Original audit finding #3 was a false positive.
+        // Dummy envelopes use the exact same server-canonical signature as
+        // real traffic (is_dummy is transport metadata the server ignores),
+        // so cover traffic is indistinguishable at the relay by design.
         let mut sig_env = crate::metadata::SignedEnvelope {
             recipient_id: hex::encode(recipient_id),
             payload_hex: hex::encode(ciphertext),
@@ -468,7 +472,7 @@ impl HybridRouter {
             message_id: hex::encode(rand::thread_rng().gen::<[u8; 16]>()),
             signature_hex: String::new(),
             compressed: false,
-            is_dummy: true, // ← hashed into signing_payload
+            is_dummy: true,
         };
 
         let payload = sig_env.signing_payload();
@@ -477,10 +481,15 @@ impl HybridRouter {
         let envelope_json =
             serde_json::to_string(&sig_env).map_err(|_| ProtocolError::InvalidMessage)?;
 
-        // Use tokio::spawn for async send from sync context
+        // Use tokio::spawn for async send from sync context; authenticate
+        // (JWT challenge-response) inside the task if needed.
         let relay_clone = relay.clone();
         let json_clone = envelope_json;
         tokio::spawn(async move {
+            if let Err(e) = relay_clone.ensure_authenticated(&identity).await {
+                warn!("COVER_TRAFFIC_AUTH_FAILED: {:?}", e);
+                return;
+            }
             if let Err(e) = relay_clone.send_envelope(&json_clone).await {
                 warn!("COVER_TRAFFIC_SEND_FAILED: {:?}", e);
             }

@@ -1,13 +1,44 @@
 //! Unified Secure Storage
 //!
 //! Handles atomic, encrypted, and versioned storage of the entire SecureContext.
-//! Includes Salt persistence and Rollback protection.
+//! Includes Salt persistence and Rollback protection with external anchor support.
 
 use crate::error::{ProtocolError, ProtocolResult};
 use crate::group::GroupManager;
 use crate::keystore::KeyStore;
 use crate::SessionManager;
 use serde::{Deserialize, Serialize};
+
+/// Trait for external monotonic sequence anchors.
+/// Implementations can use server records, hardware counters (TPM), OS keychains, etc.
+pub trait ExternalAnchor: Send + Sync {
+    /// Fetch the anchored sequence number for a device.
+    /// Returns None if no anchor exists yet.
+    fn fetch_anchor(&self, device_id: u64) -> ProtocolResult<Option<u64>>;
+
+    /// Push a new sequence number to the anchor.
+    fn push_anchor(&self, device_id: u64, sequence_number: u64) -> ProtocolResult<()>;
+
+    /// Check if anchor is available.
+    fn is_available(&self) -> bool;
+}
+
+/// No-op anchor for when no external anchor is configured.
+pub struct NoAnchor;
+
+impl ExternalAnchor for NoAnchor {
+    fn fetch_anchor(&self, _device_id: u64) -> ProtocolResult<Option<u64>> {
+        Ok(None)
+    }
+
+    fn push_anchor(&self, _device_id: u64, _sequence_number: u64) -> ProtocolResult<()> {
+        Ok(())
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+}
 
 /// Unified storage payload
 #[derive(Serialize, Deserialize)]
@@ -57,6 +88,9 @@ impl SecureStorage {
     ///
     /// File Format:
     /// MAGIC (8) || SALT (32) || ENCRYPTED_PAYLOAD
+    ///
+    /// If `anchor` is provided and available, the sequence number will be pushed
+    /// to the external anchor after successful local save.
     pub fn save_context(
         path: &std::path::Path,
         encryption_key: &[u8; 32],
@@ -66,6 +100,7 @@ impl SecureStorage {
         groups: &GroupManager,
         sequence_number: u64,
         device_id: [u8; 16],
+        anchor: Option<&dyn ExternalAnchor>,
     ) -> ProtocolResult<()> {
         let _lock_file = Self::_acquire_lock(path)?;
         use crate::crypto::CryptoHandler;
@@ -150,14 +185,38 @@ impl SecureStorage {
 
         std::fs::rename(&tmp_path, path).map_err(|_| ProtocolError::StorageError)?;
 
+        // 5. Write monotonic counter OUTSIDE blob/manifest pair — an attacker
+        // who snapshots both files can still verify them internally, but the
+        // external counter prevents replay of an older pair.
+        let counter_path = path.with_extension("counter");
+        std::fs::write(&counter_path, &payload.sequence_number.to_le_bytes())
+            .map_err(|_| ProtocolError::StorageError)?;
+
+        // 6. Push to external anchor if available
+        if let Some(anchor) = anchor {
+            if anchor.is_available() {
+                // Derive u64 device_id from first 8 bytes of [u8;16]
+                let device_id_u64 = u64::from_le_bytes(device_id[..8].try_into().unwrap_or([0u8; 8]));
+                if let Err(e) = anchor.push_anchor(device_id_u64, payload.sequence_number) {
+                    tracing::warn!("Failed to push storage anchor: {}", e);
+                    // Don't fail the save — local counter is still written
+                }
+            }
+        }
+
         // Lock released on return by `LockGuard::drop`.
         Ok(())
     }
 
     /// Load and decrypt the entire context from bytes.
+    ///
+    /// If `anchor` is provided and available, the loaded sequence number will be
+    /// verified against the external anchor. If the local sequence is <= the
+    /// anchored sequence, the load is rejected as a rollback attack.
     pub fn load_context(
         path: &std::path::Path,
         encryption_key: &[u8; 32],
+        anchor: Option<&dyn ExternalAnchor>,
     ) -> ProtocolResult<(StoragePayload, [u8; 32])> {
         let _lock_file = Self::_acquire_lock(path)?;
         use crate::crypto::CryptoHandler;
@@ -251,9 +310,40 @@ impl SecureStorage {
                 .map(|(v, _)| v)
                 .map_err(|_| ProtocolError::DeserializationError)?;
 
-        // 4. Verify Sequence Number (Rollback Protection) - v3.0.1
+        // 5. Verify monotonic counter outside blob/manifest pair — detects
+        // replay of an older (blob, manifest) snapshot that both verify
+        // internally.
+        let counter_path = path.with_extension("counter");
+        if let Ok(counter_bytes) = std::fs::read(&counter_path) {
+            if counter_bytes.len() == 8 {
+                let anchored =
+                    u64::from_le_bytes(counter_bytes.try_into().unwrap_or([0u8; 8]));
+                if payload.sequence_number < anchored {
+                    return Err(ProtocolError::StorageError); // Rollback via counter
+                }
+            }
+        }
+
+        // 4. Verify Sequence Number (Rollback Protection) - v3.0.2
         if payload.sequence_number < manifest.sequence_number {
             return Err(ProtocolError::StorageError); // Rollback detected
+        }
+
+        // 5. Verify against external anchor if available
+        if let Some(anchor) = anchor {
+            if anchor.is_available() {
+                let device_id_u64 = u64::from_le_bytes(payload.device_id[..8].try_into().unwrap_or([0u8; 8]));
+                if let Ok(Some(anchored_seq)) = anchor.fetch_anchor(device_id_u64) {
+                    if payload.sequence_number < anchored_seq {
+                        tracing::error!(
+                            "External anchor rollback detected: local_seq={} < anchored_seq={}",
+                            payload.sequence_number,
+                            anchored_seq
+                        );
+                        return Err(ProtocolError::StorageError); // Rollback via external anchor
+                    }
+                }
+            }
         }
 
         // Safety Jump for all sessions

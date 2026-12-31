@@ -1,4 +1,4 @@
-//! Error types for the Sibna Protocol v3.0.0 - Hardened Security-Oriented Implementation
+//! Error types for the Sibna Protocol v3.0.2 - Hardened Security-Oriented Implementation
 //!
 //! This module defines all error types used throughout the protocol.
 //! All errors are designed to prevent information leakage.

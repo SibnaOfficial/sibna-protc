@@ -134,7 +134,12 @@ impl SecureRandom {
             return 0;
         }
 
-        let mask = max.next_power_of_two() - 1;
+        // Audit H7: next_power_of_two() panics for max > 2^63. Fall back
+        // to a full-width mask with rejection sampling in that range.
+        let mask = match max.checked_next_power_of_two() {
+            Some(p) => p - 1,
+            None => u64::MAX,
+        };
 
         loop {
             let val = self.next_u64() & mask;
@@ -156,6 +161,11 @@ impl SecureRandom {
     }
 
     fn update_entropy_pool(&mut self, generated: &[u8]) {
+        // Audit H7: an empty `generated` slice would divide by zero
+        // (`i % generated.len()`) below — bail out instead of panicking.
+        if generated.is_empty() {
+            return;
+        }
         // SECURITY FIX: Use HKDF-like mixing instead of simple add+rotate.
         // The previous wrapping_add + rotate_left(3) was a non-cryptographic
         // mixing function. This uses SHA-256-based mixing for better security.

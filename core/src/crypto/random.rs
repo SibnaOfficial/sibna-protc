@@ -109,7 +109,6 @@ impl SecureRandom {
         // SECURITY: Wipe OsRng-derived buffer. Sensitive entropy must not
         // linger on the heap after use (otherwise an attacker with heap
         // disclosure primitives could recover a portion of the output).
-        use zeroize::Zeroize;
         os_bytes.zeroize();
 
         self.update_entropy_pool(buf);
@@ -169,7 +168,7 @@ impl SecureRandom {
         // SECURITY FIX: Use HKDF-like mixing instead of simple add+rotate.
         // The previous wrapping_add + rotate_left(3) was a non-cryptographic
         // mixing function. This uses SHA-256-based mixing for better security.
-        use sha2::{Digest, Sha256};
+        use sha2::Digest;
         let mut hasher = Sha256::new();
         hasher.update(&self.entropy_pool);
         hasher.update(generated);

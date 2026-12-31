@@ -301,6 +301,10 @@ pub unsafe extern "C" fn sibna_context_set_device_link(
 ///
 /// # Returns
 /// `SibnaResult::Ok` on success
+///
+/// # Safety
+/// `version` must be null or point to a writable buffer of at least
+/// `version_len` bytes, valid for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn sibna_version(version: *mut c_char, version_len: usize) -> SibnaResult {
     if version.is_null() {
@@ -347,6 +351,12 @@ pub unsafe extern "C" fn sibna_version(version: *mut c_char, version_len: usize)
 ///
 /// # Returns
 /// `SibnaResult::Ok` on success
+///
+/// # Safety
+/// `key` must point to 32 readable bytes; `plaintext` to `plaintext_len`
+/// readable bytes; `associated_data` to `ad_len` readable bytes (or null
+/// when `ad_len == 0`); `ciphertext` must point to a writable `ByteBuffer`.
+/// All buffers must remain valid for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn sibna_encrypt(
     key: *const u8,
@@ -358,7 +368,14 @@ pub unsafe extern "C" fn sibna_encrypt(
 ) -> SibnaResult {
     // Panic containment: never unwind across the C ABI.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        sibna_encrypt_inner(key, plaintext, plaintext_len, associated_data, ad_len, ciphertext)
+        sibna_encrypt_inner(
+            key,
+            plaintext,
+            plaintext_len,
+            associated_data,
+            ad_len,
+            ciphertext,
+        )
     })) {
         Ok(r) => r,
         Err(_) => {
@@ -437,6 +454,13 @@ unsafe fn sibna_encrypt_inner(
 ///
 /// # Returns
 /// `SibnaResult::Ok` on success
+///
+/// # Safety
+/// `key` must point to 32 readable bytes; `ciphertext` to
+/// `ciphertext_len` readable bytes; `associated_data` to `ad_len`
+/// readable bytes (or null when `ad_len == 0`); `plaintext` must point
+/// to a writable `ByteBuffer`. All buffers must remain valid for the
+/// duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn sibna_decrypt(
     key: *const u8,
@@ -448,7 +472,14 @@ pub unsafe extern "C" fn sibna_decrypt(
 ) -> SibnaResult {
     // Panic containment: never unwind across the C ABI.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        sibna_decrypt_inner(key, ciphertext, ciphertext_len, associated_data, ad_len, plaintext)
+        sibna_decrypt_inner(
+            key,
+            ciphertext,
+            ciphertext_len,
+            associated_data,
+            ad_len,
+            plaintext,
+        )
     })) {
         Ok(r) => r,
         Err(_) => {
@@ -527,6 +558,9 @@ unsafe fn sibna_decrypt_inner(
 ///
 /// # Returns
 /// `SibnaResult::Ok` on success
+///
+/// # Safety
+/// `output` must point to a writable buffer of at least `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn sibna_random_bytes(len: usize, output: *mut u8) -> SibnaResult {
     if output.is_null() {
@@ -563,6 +597,9 @@ pub unsafe extern "C" fn sibna_random_bytes(len: usize, output: *mut u8) -> Sibn
 ///
 /// # Returns
 /// `SibnaResult::Ok` on success
+///
+/// # Safety
+/// `key` must point to a writable buffer of at least 32 bytes.
 #[no_mangle]
 pub unsafe extern "C" fn sibna_generate_key(key: *mut u8) -> SibnaResult {
     if key.is_null() {
@@ -591,6 +628,11 @@ pub unsafe extern "C" fn sibna_generate_key(key: *mut u8) -> SibnaResult {
 ///
 /// # Arguments
 /// * `buffer` - Buffer to free
+///
+/// # Safety
+/// `buffer` must be null or point to a valid `ByteBuffer` previously
+/// produced by this library (e.g. via `sibna_encrypt`). The buffer must
+/// not be used after this call, and must not be freed twice.
 #[no_mangle]
 pub unsafe extern "C" fn sibna_free_buffer(buffer: *mut ByteBuffer) {
     if !buffer.is_null() {
@@ -608,6 +650,9 @@ pub unsafe extern "C" fn sibna_free_buffer(buffer: *mut ByteBuffer) {
 ///
 /// # Returns
 /// `SibnaResult::Ok` on success
+///
+/// # Safety
+/// `buffer` must point to a writable buffer of at least `buffer_len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn sibna_last_error(buffer: *mut c_char, buffer_len: usize) -> SibnaResult {
     let error_msg_owned = LAST_ERROR.with(|e| {
@@ -645,6 +690,11 @@ pub unsafe extern "C" fn sibna_last_error(buffer: *mut c_char, buffer_len: usize
 ///
 /// # Returns
 /// `SibnaResult::Ok` on success
+///
+/// # Safety
+/// `context` must be a valid handle from `sibna_context_create`; `peer_id`
+/// must point to `peer_id_len` readable bytes; `session` must point to a
+/// writable `*mut SibnaSession`.
 #[no_mangle]
 pub unsafe extern "C" fn sibna_session_create(
     context: *mut SibnaContext,
@@ -683,6 +733,11 @@ pub unsafe extern "C" fn sibna_session_create(
 ///
 /// # Arguments
 /// * `session` - Session handle to destroy
+///
+/// # Safety
+/// `session` must be null or a valid handle returned by
+/// `sibna_session_create`. The handle must not be used after this call
+/// and must not be destroyed twice.
 #[no_mangle]
 pub unsafe extern "C" fn sibna_session_destroy(session: *mut SibnaSession) {
     if !session.is_null() {
@@ -724,6 +779,11 @@ fn map_error(error: ProtocolError) -> SibnaResult {
 ///
 /// # Returns
 /// `SibnaResult::Ok` on success
+///
+/// # Safety
+/// `context` must be a valid handle from `sibna_context_create`;
+/// `ed25519_pub_out` and `x25519_pub_out` must each point to writable
+/// buffers of at least 32 bytes.
 #[no_mangle]
 pub unsafe extern "C" fn sibna_generate_identity(
     context: *mut SibnaContext,
@@ -756,6 +816,10 @@ pub unsafe extern "C" fn sibna_generate_identity(
 ///
 /// # Returns
 /// `SibnaResult::Ok` on success, `SibnaResult::KeyNotFound` if no identity or signed prekey.
+///
+/// # Safety
+/// `context` must be a valid handle from `sibna_context_create`;
+/// `bundle_out` must point to a writable `ByteBuffer`.
 #[no_mangle]
 pub unsafe extern "C" fn sibna_generate_prekey_bundle(
     context: *mut SibnaContext,
@@ -790,6 +854,11 @@ pub unsafe extern "C" fn sibna_generate_prekey_bundle(
 ///
 /// # Returns
 /// `SibnaResult::Ok` on success
+///
+/// # Safety
+/// `context` must be a valid handle from `sibna_context_create`;
+/// `bundle_bytes` must point to `bundle_len` readable bytes and
+/// `peer_id` to `peer_id_len` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn sibna_perform_handshake(
     context: *mut SibnaContext,
@@ -868,6 +937,13 @@ pub unsafe extern "C" fn sibna_perform_handshake(
 ///
 /// # Returns
 /// `SibnaResult::Ok` on success
+///
+/// # Safety
+/// `context` must be a valid handle from `sibna_context_create`;
+/// `session_id`/`plaintext`/`associated_data` must point to
+/// `session_id_len`/`plaintext_len`/`ad_len` readable bytes
+/// (`associated_data` may be null when `ad_len == 0`);
+/// `ciphertext_out` must point to a writable `ByteBuffer`.
 #[no_mangle]
 pub unsafe extern "C" fn sibna_session_encrypt(
     context: *mut SibnaContext,
@@ -881,7 +957,16 @@ pub unsafe extern "C" fn sibna_session_encrypt(
 ) -> SibnaResult {
     // Panic containment: never unwind across the C ABI.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        sibna_session_encrypt_inner(context, session_id, session_id_len, plaintext, plaintext_len, associated_data, ad_len, ciphertext_out)
+        sibna_session_encrypt_inner(
+            context,
+            session_id,
+            session_id_len,
+            plaintext,
+            plaintext_len,
+            associated_data,
+            ad_len,
+            ciphertext_out,
+        )
     })) {
         Ok(r) => r,
         Err(_) => {
@@ -953,6 +1038,13 @@ unsafe fn sibna_session_encrypt_inner(
 /// # Returns
 /// `SibnaResult::Ok` on success, `SibnaResult::AuthenticationFailed` on tampered data,
 /// `SibnaResult::SessionNotFound` if the session does not exist.
+///
+/// # Safety
+/// `context` must be a valid handle from `sibna_context_create`;
+/// `session_id`/`ciphertext`/`associated_data` must point to
+/// `session_id_len`/`ciphertext_len`/`ad_len` readable bytes
+/// (`associated_data` may be null when `ad_len == 0`);
+/// `plaintext_out` must point to a writable `ByteBuffer`.
 #[no_mangle]
 pub unsafe extern "C" fn sibna_session_decrypt(
     context: *mut SibnaContext,
@@ -966,7 +1058,16 @@ pub unsafe extern "C" fn sibna_session_decrypt(
 ) -> SibnaResult {
     // Panic containment: never unwind across the C ABI.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        sibna_session_decrypt_inner(context, session_id, session_id_len, ciphertext, ciphertext_len, associated_data, ad_len, plaintext_out)
+        sibna_session_decrypt_inner(
+            context,
+            session_id,
+            session_id_len,
+            ciphertext,
+            ciphertext_len,
+            associated_data,
+            ad_len,
+            plaintext_out,
+        )
     })) {
         Ok(r) => r,
         Err(_) => {
@@ -1036,6 +1137,11 @@ unsafe fn sibna_session_decrypt_inner(
 /// Sign `data` with the context's Ed25519 identity key.
 ///
 /// `signature_out` must point to a 64-byte buffer.
+///
+/// # Safety
+/// `context` must be a valid handle from `sibna_context_create`;
+/// `data` must point to `data_len` readable bytes; `signature_out`
+/// must point to a writable buffer of at least 64 bytes.
 #[no_mangle]
 pub unsafe extern "C" fn sibna_identity_sign(
     context: *mut SibnaContext,
@@ -1080,6 +1186,10 @@ pub unsafe extern "C" fn sibna_identity_sign(
 /// `signature`   — 64-byte signature.
 ///
 /// Returns `SibnaResult::Ok` if valid, `SibnaResult::AuthenticationFailed` if not.
+///
+/// # Safety
+/// `ed25519_pub` must point to 32 readable bytes, `data` to `data_len`
+/// readable bytes, and `signature` to 64 readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn sibna_identity_verify(
     ed25519_pub: *const u8,
@@ -1140,10 +1250,17 @@ pub unsafe extern "C" fn sibna_identity_verify(
 ///
 /// Currently a no-op because identity state is owned by the context.
 /// Provided for API symmetry with future handle-based identity APIs.
+///
+/// # Safety
+/// `_context` may be null or any value; it is ignored.
 #[no_mangle]
 pub unsafe extern "C" fn sibna_identity_destroy(_context: *mut SibnaContext) {}
 
 /// Create a group session with the given 32-byte `group_id`.
+///
+/// # Safety
+/// `context` must be a valid handle from `sibna_context_create`;
+/// `group_id` must point to 32 readable bytes (`group_id_len` must be 32).
 #[no_mangle]
 pub unsafe extern "C" fn sibna_group_create(
     context: *mut SibnaContext,
@@ -1160,7 +1277,10 @@ pub unsafe extern "C" fn sibna_group_create(
     }
 
     let ctx = unsafe { &*(context as *const crate::SecureContext) };
-    let id_slice = unsafe { slice::from_raw_parts(group_id, 32) };
+    let id_slice = match unsafe { ffi_slice(group_id, 32) } {
+        Some(s) => s,
+        None => return SibnaResult::InvalidArgument,
+    };
     let mut id_arr = [0u8; 32];
     id_arr.copy_from_slice(id_slice);
 
@@ -1171,6 +1291,10 @@ pub unsafe extern "C" fn sibna_group_create(
 }
 
 /// Remove a group session from the context.
+///
+/// # Safety
+/// `context` must be a valid handle from `sibna_context_create`;
+/// `group_id` must point to 32 readable bytes (`group_id_len` must be 32).
 #[no_mangle]
 pub unsafe extern "C" fn sibna_group_destroy(
     context: *mut SibnaContext,
@@ -1187,7 +1311,10 @@ pub unsafe extern "C" fn sibna_group_destroy(
     }
 
     let ctx = unsafe { &*(context as *const crate::SecureContext) };
-    let id_slice = unsafe { slice::from_raw_parts(group_id, 32) };
+    let id_slice = match unsafe { ffi_slice(group_id, 32) } {
+        Some(s) => s,
+        None => return SibnaResult::InvalidArgument,
+    };
     let mut id_arr = [0u8; 32];
     id_arr.copy_from_slice(id_slice);
 
@@ -1292,7 +1419,7 @@ mod tests {
                     MAX_FFI_INPUT + 1,
                     ptr::null(),
                     0,
-                    &mut out
+                    &mut out,
                 )
             },
             SibnaResult::InvalidArgument

@@ -230,13 +230,14 @@ class Session:
             "messages_received": r.messages_received,
             "role_is_initiator": self._role_is_initiator,
             "skipped_keys": [
-                [dh_pub.hex(), int(num), mk.hex()]
-                for (dh_pub, num), mk in r.skipped_keys.items()
+                [dh_pub.hex(), int(num), mk.hex()] for (dh_pub, num), mk in r.skipped_keys.items()
             ],
         }
 
     @classmethod
-    def import_state(cls, state: dict[str, Any], config: Optional[SessionConfig] = None) -> "Session":
+    def import_state(
+        cls, state: dict[str, Any], config: Optional[SessionConfig] = None
+    ) -> "Session":
         """Restore a session from a previously exported state dict.
 
         The DH private scalar is deliberately NOT restored: it is regenerated
@@ -280,8 +281,12 @@ class Session:
             sending_chain=_chain("sending_chain"),
             receiving_chain=_chain("receiving_chain"),
             dh_local_private=None,  # Never restore private scalar
-            dh_local_public=bytes.fromhex(state["dh_local_public"]) if state.get("dh_local_public") else None,
-            dh_remote_public=bytes.fromhex(state["dh_remote_public"]) if state.get("dh_remote_public") else None,
+            dh_local_public=(
+                bytes.fromhex(state["dh_local_public"]) if state.get("dh_local_public") else None
+            ),
+            dh_remote_public=(
+                bytes.fromhex(state["dh_remote_public"]) if state.get("dh_remote_public") else None
+            ),
             previous_counter=int(state.get("previous_counter", 0)),
         )
         ratchet.messages_sent = int(state.get("messages_sent", 0))

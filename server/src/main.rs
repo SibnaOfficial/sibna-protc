@@ -679,7 +679,7 @@ async fn delete_prekey_handler(
 }
 
 /// Storage Anchor — External Monotonic Sequence Anchor
-/// 
+///
 /// Provides an external freshness anchor for rollback protection.
 /// The server stores the latest sequence number per (user_id, device_id).
 /// Clients MUST push their sequence number on every storage save.
@@ -709,11 +709,7 @@ async fn storage_anchor_push_handler(
 ) -> impl IntoResponse {
     // Verify the caller owns the identity
     if claims.sub != req.user_id {
-        return (
-            StatusCode::FORBIDDEN,
-            "Cannot push anchor for another user",
-        )
-            .into_response();
+        return (StatusCode::FORBIDDEN, "Cannot push anchor for another user").into_response();
     }
 
     // Device ID must match one of the user's linked devices
@@ -724,7 +720,11 @@ async fn storage_anchor_push_handler(
     let key = format!("{}:{}", req.user_id, req.device_id);
     let value = req.sequence_number.to_le_bytes();
 
-    match state.db.tree_storage_counter.insert(key.as_bytes(), value.as_ref()) {
+    match state
+        .db
+        .tree_storage_counter
+        .insert(key.as_bytes(), value.as_ref())
+    {
         Ok(()) => StatusCode::OK.into_response(),
         Err(e) => {
             tracing::error!("Failed to store storage anchor: {}", e);

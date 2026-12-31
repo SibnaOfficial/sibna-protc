@@ -39,7 +39,7 @@ use super::{P2pError, P2pResult};
 use crate::{
     handshake::{HandshakeRole, PreKeyBundle},
     keystore::IdentityKeyPair,
-    p2p::wire::{encode_msg, decode_msg, P2pMsg, MSG_HELLO, MSG_BUNDLE, MSG_ENVELOPE, MSG_OK, MSG_ERROR, PROTOCOL_VERSION},
+    p2p::wire::{decode_msg, encode_msg, P2pMsg, PROTOCOL_VERSION},
     ratchet::DoubleRatchetSession,
     Config,
 };
@@ -357,7 +357,7 @@ pub async fn initiator_handshake(
         let envelope_signing_payload = build_stealth_envelope_signing_payload(&stealth_envelope);
         let signature = identity.sign(&envelope_signing_payload)?;
         stealth_envelope.envelope_signature = Some(signature);
-        
+
         let envelope_payload =
             bincode::serde::encode_to_vec(&stealth_envelope, bincode::config::legacy())
                 .map_err(|e| P2pError::Framing(e.to_string()))?;
@@ -545,11 +545,16 @@ pub async fn responder_handshake(
             let expected_payload = build_stealth_envelope_signing_payload(&stealth_envelope);
             let sig_bytes: [u8; 64] = sig;
             // Verify using initiator's Ed25519 public key
-            let initiator_verify_key = ed25519_dalek::VerifyingKey::from_bytes(
-                &stealth_envelope.initiator_ed25519_pub,
-            ).map_err(|_| P2pError::Handshake("Invalid initiator Ed25519 public key".into()))?;
+            let initiator_verify_key =
+                ed25519_dalek::VerifyingKey::from_bytes(&stealth_envelope.initiator_ed25519_pub)
+                    .map_err(|_| {
+                        P2pError::Handshake("Invalid initiator Ed25519 public key".into())
+                    })?;
             let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
-            if !initiator_verify_key.verify_strict(&expected_payload, &signature).is_ok() {
+            if initiator_verify_key
+                .verify_strict(&expected_payload, &signature)
+                .is_err()
+            {
                 return Err(P2pError::Handshake(
                     "StealthEnvelope signature verification failed".into(),
                 ));

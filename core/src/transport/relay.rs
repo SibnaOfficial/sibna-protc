@@ -115,10 +115,8 @@ impl RelayClient {
         if !res.status().is_success() {
             return Err(ProtocolError::HandshakeFailed);
         }
-        let chall: serde_json::Value = res
-            .json()
-            .await
-            .map_err(|_| ProtocolError::InternalError)?;
+        let chall: serde_json::Value =
+            res.json().await.map_err(|_| ProtocolError::InternalError)?;
         let challenge_hex = chall["challenge_hex"]
             .as_str()
             .ok_or(ProtocolError::InvalidMessage)?
@@ -146,10 +144,7 @@ impl RelayClient {
         if !res.status().is_success() {
             return Err(ProtocolError::HandshakeFailed);
         }
-        let tok: serde_json::Value = res
-            .json()
-            .await
-            .map_err(|_| ProtocolError::InternalError)?;
+        let tok: serde_json::Value = res.json().await.map_err(|_| ProtocolError::InternalError)?;
         let token = tok["token"]
             .as_str()
             .ok_or(ProtocolError::InvalidMessage)?

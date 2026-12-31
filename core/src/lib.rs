@@ -1008,6 +1008,7 @@ impl SecureContext {
     }
 
     /// Load the entire context from disk with an optional external anchor for rollback protection.
+    #[allow(unreachable_code, unused_variables)]
     pub fn load_from_disk_with_anchor(
         path: &std::path::Path,
         password: &[u8],
@@ -1052,11 +1053,8 @@ impl SecureContext {
             }
         };
 
-        let (payload, _) = crate::storage::SecureStorage::load_context(
-            path,
-            &*storage_key,
-            anchor,
-        )?;
+        let (payload, _) =
+            crate::storage::SecureStorage::load_context(path, &*storage_key, anchor)?;
 
         let config = payload.sessions._config.clone();
         // Restore the device ID that was saved with the context. Loading

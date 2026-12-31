@@ -360,7 +360,7 @@ class GroupSession:
         self._sender_keys: Dict[bytes, SenderKey] = {}  # public_key -> SenderKey
         # Skipped message keys for out-of-order group delivery, keyed by
         # (sender_pub, key_id, message_number) — audit F-04. Bounded.
-        self._skipped_group_keys: Dict[tuple, bytes] = {}
+        self._skipped_group_keys: Dict[tuple[bytes, int, int], bytes] = {}
         self.members: List[bytes] = []
         self.epoch = 0
         self.created_at = time.time()
@@ -565,7 +565,7 @@ class GroupSession:
 
         # Work on a clone; commit only on AEAD success.
         work = sender_key.clone()
-        new_skipped: Dict[tuple, bytes] = {}
+        new_skipped: Dict[tuple[bytes, int, int], bytes] = {}
 
         if message.message_number < work.message_number:
             # Out-of-order (or replay): only the skipped cache may serve it.

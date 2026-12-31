@@ -17,8 +17,7 @@ const T_PREKEYS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("prekeys")
 const T_DEDUP: TableDefinition<&[u8], &[u8]> = TableDefinition::new("dedup");
 const T_QUEUE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("queue");
 const T_CHALLENGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("challenges");
-const T_STORAGE_COUNTER: TableDefinition<&[u8], &[u8]> =
-    TableDefinition::new("storage_counter");
+const T_STORAGE_COUNTER: TableDefinition<&[u8], &[u8]> = TableDefinition::new("storage_counter");
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TableKind {

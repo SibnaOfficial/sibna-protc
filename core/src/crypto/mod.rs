@@ -412,7 +412,6 @@ pub fn validate_key_security(key: &[u8]) -> CryptoResult<()> {
 
     // Check for repeating patterns (simple check)
     let half = key.len() / 2;
-    use subtle::ConstantTimeEq;
     if key[..half].ct_eq(&key[half..]).into() {
         return Err(CryptoError::WeakKey);
     }
@@ -527,8 +526,7 @@ pub mod serde_helpers {
 
     /// Serde helper for Ed25519 signature (Option<[u8; 64]>)
     pub mod ed25519_sig {
-        use super::*;
-        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+        use serde::{Deserialize, Deserializer, Serializer};
 
         pub fn serialize<S>(sig: &Option<[u8; 64]>, serializer: S) -> Result<S::Ok, S::Error>
         where

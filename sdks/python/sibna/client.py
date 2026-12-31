@@ -225,6 +225,8 @@ class SibnaClient:
             device_id: Device ID (u64)
             sequence_number: Monotonic sequence number
         """
+        if not self.identity:
+            raise AuthError("No identity loaded — cannot push storage anchor")
         r = self._session.post(
             f"{self.server}/v1/storage/anchor",
             json={
@@ -250,7 +252,7 @@ class SibnaClient:
         )
         self._check_response(r, "storage/anchor/fetch")
         data = r.json()
-        return data.get("sequence_number")
+        return cast(Optional[int], data.get("sequence_number"))
 
     # ── Messages ────────────────────────────────────────────────────
 
@@ -272,9 +274,7 @@ class SibnaClient:
             raise AuthError("Unsigned envelope sending is disabled (fail-closed)")
         if not self.identity:
             raise AuthError("No identity loaded — cannot sign envelope")
-        body = make_signed_envelope(
-            self.identity, recipient_id, payload_hex, compressed=compress
-        )
+        body = make_signed_envelope(self.identity, recipient_id, payload_hex, compressed=compress)
 
         headers = self._auth_headers()
 
@@ -478,6 +478,7 @@ class AsyncSibnaClient:
             raise AuthError("No identity loaded")
 
         import aiohttp
+
         ssl_ctx = self._make_ssl_context() if self.server.startswith("https://") else None
         connector = aiohttp.TCPConnector(ssl=ssl_ctx) if ssl_ctx else None
         async with aiohttp.ClientSession(connector=connector) as session:
@@ -506,6 +507,7 @@ class AsyncSibnaClient:
             raise AuthError("No identity loaded")
 
         import aiohttp
+
         ssl_ctx = self._make_ssl_context() if self.server.startswith("https://") else None
         connector = aiohttp.TCPConnector(ssl=ssl_ctx) if ssl_ctx else None
         async with aiohttp.ClientSession(connector=connector) as session:
@@ -519,7 +521,7 @@ class AsyncSibnaClient:
                 if r.status >= 400:
                     raise NetworkError(f"Fetch anchor failed: {r.status}")
                 data = await r.json()
-                return data.get("sequence_number")
+                return cast(Optional[int], data.get("sequence_number"))
 
     async def send(
         self,
@@ -552,6 +554,7 @@ class AsyncSibnaClient:
             raise AuthError("No identity loaded — cannot sign envelope")
 
         import os
+
         dummy_recipient = recipient_id or os.urandom(32).hex()
         dummy_payload = ""  # Empty payload for dummy
 
@@ -567,7 +570,7 @@ class AsyncSibnaClient:
         min_delay_sec: float = 5.0,
         max_delay_sec: float = 30.0,
         recipient_id: Optional[str] = None,
-    ) -> asyncio.Task:
+    ) -> asyncio.Task[None]:
         """Start a background task that sends cover traffic at random intervals.
 
         Args:
@@ -578,8 +581,10 @@ class AsyncSibnaClient:
         Returns:
             asyncio.Task that can be cancelled to stop the loop
         """
+
         async def loop():
             import random
+
             try:
                 while True:
                     delay = random.uniform(min_delay_sec, max_delay_sec)
@@ -590,6 +595,7 @@ class AsyncSibnaClient:
             except Exception as e:
                 # Log but don't crash the loop
                 import logging
+
                 logging.getLogger(__name__).warning(f"Cover traffic loop error: {e}")
 
         return asyncio.create_task(loop())

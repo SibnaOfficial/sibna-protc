@@ -83,6 +83,7 @@ from .errors import CryptoError, ValidationError, ProtocolError, NetworkError, P
 
 # Frame format: [4 bytes LE frame length][payload]
 # Payload = message_type (u8) + message-specific data
+HEADER_LEN = 4
 MAX_FRAME_BYTES = 10 * 1024 * 1024
 
 # Message types
@@ -106,11 +107,33 @@ HANDSHAKE_KDF_INFO = b"SibnaHandshake_v4"
 
 # ── Wire Format Helpers ─────────────────────────────────────────────────────
 
+
+def _bc_vec(data: bytes) -> bytes:
+    """Encode a bincode legacy Vec<u8>: u64 LE length + bytes.
+
+    Used inside StealthBundle/StealthEnvelope payloads to match the Rust
+    bincode (legacy config) serialization of Vec<u8> fields.
+    """
+    return struct.pack("<Q", len(data)) + data
+
+
+def _bc_read_vec(data: bytes, offset: int) -> tuple[bytes, int]:
+    """Decode a bincode legacy Vec<u8> at `offset`; return (bytes, new_offset)."""
+    if offset + 8 > len(data):
+        raise ProtocolError("Bincode payload truncated (vec length)")
+    (n,) = struct.unpack("<Q", data[offset : offset + 8])
+    offset += 8
+    if n > MAX_FRAME_BYTES or offset + n > len(data):
+        raise ProtocolError("Bincode payload truncated (vec body)")
+    return data[offset : offset + n], offset + n
+
+
 def encode_frame(payload: bytes) -> bytes:
     """Encode a frame: [4 bytes LE length][payload]"""
     if len(payload) > MAX_FRAME_BYTES:
         raise ProtocolError("Frame too large")
     return struct.pack("<I", len(payload)) + payload
+
 
 def decode_frame(buf: bytes) -> bytes:
     """Decode a length-prefixed frame. Returns the payload."""
@@ -151,7 +174,9 @@ class Hello:
         version = payload[1]
         ephemeral_pub = payload[2:34]
         initiator_device_id = payload[34:50]
-        return cls(version=version, ephemeral_pub=ephemeral_pub, initiator_device_id=initiator_device_id)
+        return cls(
+            version=version, ephemeral_pub=ephemeral_pub, initiator_device_id=initiator_device_id
+        )
 
 
 @dataclass
@@ -448,6 +473,7 @@ def encode_stealth_envelope(
     # Sign the envelope contents (domain-separated)
     if initiator_ed25519_priv is not None:
         from .crypto import Ed25519KeyPair
+
         signing_key = Ed25519KeyPair.from_seed(initiator_ed25519_priv)
         signing_payload = b"SibnaStealthEnvelope_v1" + bytes(envelope_data)
         signature = signing_key.sign(signing_payload)
@@ -766,8 +792,10 @@ async def responder_handshake(
         signing_payload.append(0)
     # Verify signature
     from .crypto import Ed25519KeyPair
-    peer_verify_key = Ed25519KeyPair.from_public(stealth_envelope["initiator_ed25519_pub"])
-    if not peer_verify_key.verify(bytes(signing_payload), envelope_sig):
+
+    if not Ed25519KeyPair.verify_with_key(
+        stealth_envelope["initiator_ed25519_pub"], bytes(signing_payload), envelope_sig
+    ):
         raise ProtocolError("StealthEnvelope signature verification failed")
 
     # 4. Transcript binding (matches X3DH responder transcript order).

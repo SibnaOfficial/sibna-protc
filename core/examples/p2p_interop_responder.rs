@@ -2,16 +2,25 @@
 //! `READY <port> <responder_ed25519_pub_hex>`, accepts one handshake,
 //! sends one encrypted message, then receives and prints one message.
 //! Usage: p2p_interop_responder <expected_initiator_ed25519_pub_hex>
+//!
+//! Run with: cargo run --example p2p_interop_responder --features p2p
 
+#[cfg(feature = "p2p")]
 use std::io::Write;
+#[cfg(feature = "p2p")]
 use std::net::SocketAddr;
 
+#[cfg(feature = "p2p")]
 use sibna_core::p2p::{P2pConfig, P2pNode};
+#[cfg(feature = "p2p")]
 use sibna_core::{Config, SecureContext};
 
+#[cfg(feature = "p2p")]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let expected_hex = std::env::args().nth(1).expect("expected initiator pub hex arg");
+    let expected_hex = std::env::args()
+        .nth(1)
+        .expect("expected initiator pub hex arg");
     let expected_bytes = hex::decode(&expected_hex)?;
     let mut expected = [0u8; 32];
     expected.copy_from_slice(&expected_bytes);
@@ -40,4 +49,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("RECEIVED:{}", String::from_utf8_lossy(&msg));
     std::io::stdout().flush()?;
     Ok(())
+}
+
+#[cfg(not(feature = "p2p"))]
+fn main() {
+    eprintln!("This example requires the 'p2p' feature. Run with: cargo run --example p2p_interop_responder --features p2p");
 }

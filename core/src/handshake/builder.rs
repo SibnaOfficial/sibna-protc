@@ -429,7 +429,6 @@ impl X3dhHandshake {
         // Zeroize the local SPK scalar as soon as we are done with it.
         // The X3DH computation already used it; we no longer need it after
         // building the output.
-        use zeroize::Zeroize;
         our_signed_prekey.zeroize();
 
         output.validate()?;

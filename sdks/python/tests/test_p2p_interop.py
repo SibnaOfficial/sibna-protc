@@ -182,8 +182,8 @@ async def test_rust_initiator_python_responder():
 
     # Python encode
     # device_id is a u32, convert to 16-byte array (first 4 bytes = device_id LE, rest zeros)
-    bob_device_id_bytes = bob_bundle.device_id.to_bytes(4, 'little') + bytes(12)
-    alice_device_id_bytes = alice_bundle.device_id.to_bytes(4, 'little') + bytes(12)
+    bob_device_id_bytes = bob_bundle.device_id.to_bytes(4, "little") + bytes(12)
+    alice_device_id_bytes = alice_bundle.device_id.to_bytes(4, "little") + bytes(12)
 
     stealth_bundle_py = encode_stealth_bundle(
         responder_ed25519_pub=bob_identity_ed.public_key,
@@ -253,11 +253,73 @@ async def test_python_initiator_python_responder_loopback():
         root_identity_key=bob_identity_ed.public_key,
     )
 
-    # Create in-memory pipe for communication
-    # We'll use asyncio streams for a local loopback test
-    # This tests the full handshake logic in Python
+    # Real TCP loopback: Python initiator <-> Python responder over a socket.
+    # This exercises _read_frame/_write_frame, the StealthBundle/StealthEnvelope
+    # codecs (incl. _bc_vec), and the Ed25519 envelope-signature verification.
+    bob_device_id = os.urandom(16)
+    bob_bundle = generate_peer_bundle(
+        identity_ed=bob_identity_ed,
+        identity_x25519=bob_identity_x25519,
+        signed_prekey=bob_signed_prekey,
+        onetime_prekey=bob_onetime_prekey,
+        device_id_bytes=bob_device_id,
+        root_identity_key=bob_identity_ed.public_key,
+    )
 
-    print("✓ Loopback test structure ready (requires network setup)")
+    result: dict = {}
+    done = asyncio.Event()
+
+    async def _on_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            session, peer_id = await responder_handshake(
+                reader,
+                writer,
+                bob_identity_ed,
+                bob_identity_x25519,
+                bob_signed_prekey,
+                bob_onetime_prekey,
+                our_device_id=bob_device_id,
+                timeout_secs=10,
+                expected_peer_identity=alice_identity_ed.public_key,
+            )
+            result["session"] = session
+            result["peer_id"] = peer_id
+        except Exception as exc:  # surfaced by the assertions below
+            result["error"] = exc
+        finally:
+            done.set()
+            writer.close()
+
+    server = await asyncio.start_server(_on_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        alice_session, bob_peer = await initiator_handshake(
+            reader,
+            writer,
+            alice_identity_ed,
+            alice_identity_x25519,
+            bob_bundle,
+            our_device_id=device_id,
+            peer_device_id=bob_device_id,
+            timeout_secs=10,
+            expected_peer_identity=bob_identity_ed.public_key,
+        )
+        await asyncio.wait_for(done.wait(), timeout=10)
+    finally:
+        server.close()
+        await server.wait_closed()
+        writer.close()
+
+    assert "error" not in result, f"responder failed: {result.get('error')!r}"
+    assert bob_peer == bob_identity_ed.public_key
+    assert result["peer_id"] == alice_identity_ed.public_key
+
+    # End-to-end message over the established Double Ratchet sessions.
+    ciphertext = alice_session.encrypt(b"hello bob via p2p")
+    plaintext = result["session"].decrypt(ciphertext)
+    assert plaintext == b"hello bob via p2p"
+    print("✓ Python P2P TCP loopback handshake + message exchange works")
 
 
 if __name__ == "__main__":

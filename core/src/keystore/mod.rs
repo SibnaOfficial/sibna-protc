@@ -70,11 +70,9 @@ impl IdentityKeyPair {
     /// were derived directly from the same seed bytes — a cryptographic domain
     /// separation failure that has been corrected here.
     pub fn from_bytes(ed_pub: &[u8], x_pub: &[u8], seed: &[u8]) -> ProtocolResult<Self> {
-        use crate::error::ProtocolError;
         use ed25519_dalek::SigningKey;
         use hkdf::Hkdf;
         use sha2::Sha256;
-        use zeroize::Zeroize;
 
         let ed25519_public: [u8; 32] = ed_pub
             .try_into()
@@ -826,8 +824,6 @@ impl KeyStore {
     /// ChaCha20-Poly1305 with `encryption_key` (32 bytes).
     /// The inner payload is bincode-serialized `KeyStore`.
     pub fn to_encrypted_bytes(&self, encryption_key: &[u8; 32]) -> ProtocolResult<Vec<u8>> {
-        use crate::crypto::CryptoHandler;
-
         // Serialize with bincode
         let plaintext = bincode::serde::encode_to_vec(self, bincode::config::legacy())
             .map_err(|_| ProtocolError::SerializationError)?;
@@ -844,8 +840,6 @@ impl KeyStore {
     ///
     /// See `to_encrypted_bytes` for the expected format.
     pub fn from_encrypted_bytes(data: &[u8], encryption_key: &[u8; 32]) -> ProtocolResult<Self> {
-        use crate::crypto::CryptoHandler;
-
         let handler = CryptoHandler::new(encryption_key.as_ref())
             .map_err(|_| ProtocolError::InternalError)?;
         let plaintext = handler

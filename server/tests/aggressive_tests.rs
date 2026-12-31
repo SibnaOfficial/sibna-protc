@@ -391,8 +391,10 @@ async fn test_delayed_queue_delivery_and_ack() {
 
     // Bob connects and receives the queued (delayed) message.
     let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
-    req.headers_mut()
-        .insert("Authorization", format!("Bearer {bob_token}").parse().unwrap());
+    req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {bob_token}").parse().unwrap(),
+    );
     let (mut ws, _) = connect_async(req).await.expect("Bob WS connect");
 
     let mut received = None;
@@ -427,8 +429,10 @@ async fn test_delayed_queue_delivery_and_ack() {
     // Bob reconnects: the ACKed message must NOT be redelivered.
     drop(ws);
     let mut req2 = format!("ws://{addr}/ws").into_client_request().unwrap();
-    req2.headers_mut()
-        .insert("Authorization", format!("Bearer {bob_token}").parse().unwrap());
+    req2.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {bob_token}").parse().unwrap(),
+    );
     let (mut ws2, _) = connect_async(req2).await.expect("Bob WS reconnect");
     let mut redelivered = false;
     for _ in 0..20 {

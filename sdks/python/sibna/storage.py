@@ -123,9 +123,7 @@ class SecureStorage:
         a strictly increasing counter per storage file.
         """
         if sequence_number is None:
-            raise ValidationError(
-                "sequence_number is required for rollback-protected storage"
-            )
+            raise ValidationError("sequence_number is required for rollback-protected storage")
         if salt is None:
             salt = os.urandom(32)
         elif len(salt) != 32:
@@ -145,9 +143,7 @@ class SecureStorage:
         enc_key, mac_key = _storage_subkeys(self._enc_key)
         # The salt is authenticated as AEAD associated data (audit F-17):
         # tampering with the stored salt makes decryption fail.
-        encrypted = chacha20_poly1305_encrypt(
-            enc_key, plaintext, STORAGE_AEAD_CONTEXT + salt
-        )
+        encrypted = chacha20_poly1305_encrypt(enc_key, plaintext, STORAGE_AEAD_CONTEXT + salt)
 
         # Atomic write: MAGIC || SALT || encrypted
         blob = STORAGE_MAGIC + salt + encrypted
@@ -275,9 +271,7 @@ class SecureStorage:
 
         # Decrypt (salt authenticated via AEAD associated data)
         try:
-            plaintext = chacha20_poly1305_decrypt(
-                enc_key, encrypted, STORAGE_AEAD_CONTEXT + salt
-            )
+            plaintext = chacha20_poly1305_decrypt(enc_key, encrypted, STORAGE_AEAD_CONTEXT + salt)
             payload = _json.loads(plaintext.decode())
         except Exception as exc:
             raise StorageError("Storage decryption failed") from exc

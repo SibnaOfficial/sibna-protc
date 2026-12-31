@@ -56,7 +56,10 @@ pub use node::P2pNode;
 #[cfg(feature = "p2p")]
 pub use peer::Peer;
 #[cfg(feature = "p2p")]
-pub use wire::{encode_frame, decode_frame, encode_msg, decode_msg, MSG_HELLO, MSG_BUNDLE, MSG_ENVELOPE, MSG_OK, MSG_ERROR, PROTOCOL_VERSION, MAX_FRAME_BYTES};
+pub use wire::{
+    decode_frame, decode_msg, encode_frame, encode_msg, MAX_FRAME_BYTES, MSG_BUNDLE, MSG_ENVELOPE,
+    MSG_ERROR, MSG_HELLO, MSG_OK, PROTOCOL_VERSION,
+};
 
 use std::net::SocketAddr;
 

@@ -730,9 +730,7 @@ impl GroupSession {
         }
         // Recipient binding: if the message binds a recipient, it must be us.
         let our_pub = PublicKey::from(our_x25519);
-        if msg.recipient_public_key != [0u8; 32]
-            && msg.recipient_public_key != our_pub.to_bytes()
-        {
+        if msg.recipient_public_key != [0u8; 32] && msg.recipient_public_key != our_pub.to_bytes() {
             return Err(ProtocolError::InvalidMessage);
         }
 
@@ -849,7 +847,7 @@ impl GroupMessage {
     /// Covers: group_id || sender_key_id || message_number || epoch ||
     ///         timestamp || first 32 bytes of ciphertext hash.
     pub fn signable_bytes(&self) -> Vec<u8> {
-        use sha2::{Digest, Sha256};
+        use sha2::Digest;
         let mut hasher = Sha256::new();
         hasher.update(&self.ciphertext);
         let ct_hash: [u8; 32] = hasher.finalize().into();

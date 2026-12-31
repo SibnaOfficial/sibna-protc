@@ -196,7 +196,8 @@ impl SecureStorage {
         if let Some(anchor) = anchor {
             if anchor.is_available() {
                 // Derive u64 device_id from first 8 bytes of [u8;16]
-                let device_id_u64 = u64::from_le_bytes(device_id[..8].try_into().unwrap_or([0u8; 8]));
+                let device_id_u64 =
+                    u64::from_le_bytes(device_id[..8].try_into().unwrap_or([0u8; 8]));
                 if let Err(e) = anchor.push_anchor(device_id_u64, payload.sequence_number) {
                     tracing::warn!("Failed to push storage anchor: {}", e);
                     // Don't fail the save — local counter is still written
@@ -316,8 +317,7 @@ impl SecureStorage {
         let counter_path = path.with_extension("counter");
         if let Ok(counter_bytes) = std::fs::read(&counter_path) {
             if counter_bytes.len() == 8 {
-                let anchored =
-                    u64::from_le_bytes(counter_bytes.try_into().unwrap_or([0u8; 8]));
+                let anchored = u64::from_le_bytes(counter_bytes.try_into().unwrap_or([0u8; 8]));
                 if payload.sequence_number < anchored {
                     return Err(ProtocolError::StorageError); // Rollback via counter
                 }
@@ -332,7 +332,8 @@ impl SecureStorage {
         // 5. Verify against external anchor if available
         if let Some(anchor) = anchor {
             if anchor.is_available() {
-                let device_id_u64 = u64::from_le_bytes(payload.device_id[..8].try_into().unwrap_or([0u8; 8]));
+                let device_id_u64 =
+                    u64::from_le_bytes(payload.device_id[..8].try_into().unwrap_or([0u8; 8]));
                 if let Ok(Some(anchored_seq)) = anchor.fetch_anchor(device_id_u64) {
                     if payload.sequence_number < anchored_seq {
                         tracing::error!(

@@ -305,7 +305,6 @@ impl SimpleKdf {
 
     /// Derive a key using HKDF-SHA512 (truncated to 256 bits)
     pub fn derive_sha512(input: &[u8], salt: &[u8]) -> CryptoResult<Zeroizing<[u8; KEY_LENGTH]>> {
-        use hkdf::Hkdf;
         use sha2::Sha512;
         let hkdf = Hkdf::<Sha512>::new(Some(salt), input);
         let mut okm = [0u8; KEY_LENGTH];
@@ -372,7 +371,6 @@ impl KeyDeriver {
             }
             KdfAlgorithm::HkdfSha512 => {
                 // implement HkdfSha512 properly using SHA-512
-                use hkdf::Hkdf;
                 use sha2::Sha512;
                 let hkdf = Hkdf::<Sha512>::new(Some(salt), password);
                 let mut okm = [0u8; KEY_LENGTH];

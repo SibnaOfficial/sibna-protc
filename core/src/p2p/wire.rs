@@ -77,7 +77,11 @@ pub enum P2pMsg {
 /// Encode a P2pMsg to the canonical wire format.
 pub fn encode_msg(msg: &P2pMsg) -> Result<Bytes, crate::error::ProtocolError> {
     let payload = match msg {
-        P2pMsg::Hello { version, ephemeral_pub, initiator_device_id } => {
+        P2pMsg::Hello {
+            version,
+            ephemeral_pub,
+            initiator_device_id,
+        } => {
             let mut payload = Vec::with_capacity(1 + 1 + 32 + 16);
             payload.push(MSG_HELLO);
             payload.push(*version);
@@ -85,7 +89,10 @@ pub fn encode_msg(msg: &P2pMsg) -> Result<Bytes, crate::error::ProtocolError> {
             payload.extend_from_slice(initiator_device_id);
             payload
         }
-        P2pMsg::Bundle { ephemeral_pub, encrypted_bundle } => {
+        P2pMsg::Bundle {
+            ephemeral_pub,
+            encrypted_bundle,
+        } => {
             let mut payload = Vec::with_capacity(1 + 32 + 4 + encrypted_bundle.len());
             payload.push(MSG_BUNDLE);
             payload.extend_from_slice(ephemeral_pub);
@@ -108,7 +115,6 @@ pub fn encode_msg(msg: &P2pMsg) -> Result<Bytes, crate::error::ProtocolError> {
             payload
         }
         P2pMsg::Error { reason } => {
-            let reason_bytes = reason.as_bytes();
             let mut payload = Vec::with_capacity(1 + 4 + reason.len());
             payload.push(MSG_ERROR);
             payload.extend_from_slice(&(reason.len() as u32).to_le_bytes());
@@ -157,7 +163,8 @@ pub fn decode_msg(bytes: &[u8]) -> Result<P2pMsg, crate::error::ProtocolError> {
             }
             let mut ephemeral_pub = [0u8; 32];
             ephemeral_pub.copy_from_slice(&payload[0..32]);
-            let enc_len = u32::from_le_bytes([payload[32], payload[33], payload[34], payload[35]]) as usize;
+            let enc_len =
+                u32::from_le_bytes([payload[32], payload[33], payload[34], payload[35]]) as usize;
             if payload.len() < 36 + enc_len {
                 return Err(crate::error::ProtocolError::InvalidMessage);
             }
@@ -171,7 +178,8 @@ pub fn decode_msg(bytes: &[u8]) -> Result<P2pMsg, crate::error::ProtocolError> {
             if payload.len() < 4 {
                 return Err(crate::error::ProtocolError::InvalidMessage);
             }
-            let enc_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+            let enc_len =
+                u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
             if payload.len() < 4 + enc_len {
                 return Err(crate::error::ProtocolError::InvalidMessage);
             }
@@ -182,7 +190,8 @@ pub fn decode_msg(bytes: &[u8]) -> Result<P2pMsg, crate::error::ProtocolError> {
             if payload.len() < 4 {
                 return Err(crate::error::ProtocolError::InvalidMessage);
             }
-            let enc_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+            let enc_len =
+                u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
             if payload.len() < 4 + enc_len {
                 return Err(crate::error::ProtocolError::InvalidMessage);
             }
@@ -193,7 +202,8 @@ pub fn decode_msg(bytes: &[u8]) -> Result<P2pMsg, crate::error::ProtocolError> {
             if payload.len() < 4 {
                 return Err(crate::error::ProtocolError::InvalidMessage);
             }
-            let reason_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+            let reason_len =
+                u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
             if payload.len() < 4 + reason_len {
                 return Err(crate::error::ProtocolError::InvalidMessage);
             }
@@ -232,34 +242,6 @@ pub fn decode_frame(buf: &[u8]) -> Result<&[u8], crate::error::ProtocolError> {
         return Err(crate::error::ProtocolError::InvalidMessage);
     }
     Ok(&buf[4..4 + len])
-}
-
-/// Read a u32 LE from a slice
-fn read_u32_le(bytes: &[u8]) -> u32 {
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-}
-
-/// Read a u16 LE from a slice
-fn read_u16_le(bytes: &[u8]) -> u16 {
-    u16::from_le_bytes([bytes[0], bytes[1]])
-}
-
-/// Read exactly N bytes from a slice
-fn read_exact(bytes: &[u8], n: usize) -> Result<&[u8], crate::error::ProtocolError> {
-    if bytes.len() < n {
-        return Err(crate::error::ProtocolError::InvalidMessage);
-    }
-    Ok(&bytes[..n])
-}
-
-/// Read exactly N bytes and advance offset
-fn read_exact_advance<'a>(buf: &'a [u8], offset: &mut usize, n: usize) -> Result<&'a [u8], crate::error::ProtocolError> {
-    if buf.len() < *offset + n {
-        return Err(crate::error::ProtocolError::InvalidMessage);
-    }
-    let slice = &buf[*offset..*offset + n];
-    *offset += n;
-    Ok(slice)
 }
 
 #[cfg(test)]
@@ -312,7 +294,11 @@ mod tests {
         let encoded = encode_msg(&msg).unwrap();
         let decoded = decode_msg(&encoded).unwrap();
         match decoded {
-            P2pMsg::Hello { version, ephemeral_pub, initiator_device_id } => {
+            P2pMsg::Hello {
+                version,
+                ephemeral_pub,
+                initiator_device_id,
+            } => {
                 assert_eq!(version, PROTOCOL_VERSION);
                 assert_eq!(ephemeral_pub, [1u8; 32]);
                 assert_eq!(initiator_device_id, [2u8; 16]);
@@ -330,7 +316,10 @@ mod tests {
         let encoded = encode_msg(&msg).unwrap();
         let decoded = decode_msg(&encoded).unwrap();
         match decoded {
-            P2pMsg::Bundle { ephemeral_pub, encrypted_bundle } => {
+            P2pMsg::Bundle {
+                ephemeral_pub,
+                encrypted_bundle,
+            } => {
                 assert_eq!(ephemeral_pub, [3u8; 32]);
                 assert_eq!(encrypted_bundle, vec![4u8; 100]);
             }

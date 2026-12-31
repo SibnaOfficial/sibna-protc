@@ -159,9 +159,7 @@ def _start_server() -> subprocess.Popen:
     # entries from a previous run (HTTP dedup now returns 409).
     import tempfile
 
-    env["SIBNA_DB_PATH"] = os.path.join(
-        tempfile.mkdtemp(prefix="sibna_test_db_"), "server.redb"
-    )
+    env["SIBNA_DB_PATH"] = os.path.join(tempfile.mkdtemp(prefix="sibna_test_db_"), "server.redb")
 
     proc = subprocess.Popen(
         [str(server_bin)],
@@ -643,9 +641,7 @@ class TestWebSocketFlow:
         await alice_ws.authenticate()
 
         bob_ws = AsyncSibnaClient(server=self.server_url)
-        bob_ws.generate_identity(
-            private_key_bytes=derive_identity_keys(BOB_SEED)[0].private_key
-        )
+        bob_ws.generate_identity(private_key_bytes=derive_identity_keys(BOB_SEED)[0].private_key)
         await bob_ws.authenticate()
 
         # Bob's receive callback with deterministic synchronization

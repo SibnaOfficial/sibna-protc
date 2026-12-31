@@ -24,4 +24,27 @@ ignore = [
     # which requires icu4x 2.x (edition2024), incompatible with MSRV 1.75.
     # No first-party code calls Url::origin()/quirks::origin().
     "RUSTSEC-2026-0592",
+    # quinn/quinn-proto/quinn-udp advisories (RUSTSEC-2026-0037, -0185, -0338,
+    # -0339, -0340, -0342, -0523, -0524, -0538): these crates are present in
+    # Cargo.lock only as optional dependencies of reqwest (http3 feature).
+    # The http3 feature is not enabled by any workspace member (verified by
+    # grep: no "http3" in any Cargo.toml), so this code is never compiled
+    # into any shipped artifact. Patched releases (>= 0.11.14 / >= 0.5.16)
+    # declare Rust 1.85 and use edition2024 manifests that Cargo 1.75
+    # cannot even parse, which would break the MSRV build outright.
+    # Tracked for upgrade/removal when MSRV is raised.
+    "RUSTSEC-2026-0037",
+    "RUSTSEC-2026-0185",
+    "RUSTSEC-2026-0338",
+    "RUSTSEC-2026-0339",
+    "RUSTSEC-2026-0340",
+    "RUSTSEC-2026-0342",
+    "RUSTSEC-2026-0523",
+    "RUSTSEC-2026-0524",
+    "RUSTSEC-2026-0538",
+    # time RFC2822 stack exhaustion (RUSTSEC-2026-0009): fix (0.3.47) needs
+    # time-core 0.1.8/deranged 0.5 (edition2024), unparseable by Cargo 1.75.
+    # `time` here is transitive via simple_asn1 (ASN.1 times only); no
+    # RFC2822 parsing anywhere in first-party code.
+    "RUSTSEC-2026-0009",
 ]

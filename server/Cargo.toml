@@ -34,7 +34,6 @@ jsonwebtoken = "9.3"
 sha2 = { workspace = true }
 hmac = { workspace = true }
 futures-util = "0.3"
-tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 dashmap = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
 rand = { workspace = true }
@@ -44,7 +43,7 @@ subtle = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio-tungstenite = "0.24"
 jsonwebtoken = "9.3"
 uuid = { version = "1.8", features = ["v4"] }

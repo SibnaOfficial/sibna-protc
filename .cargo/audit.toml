@@ -15,4 +15,20 @@ ignore = [
     "RUSTSEC-2026-0041",
     "RUSTSEC-2025-0134",
     "RUSTSEC-2026-0592",
+    # quinn* (optional reqwest http3 dep, feature never enabled in this
+    # workspace; patched releases require Rust 1.85/edition2024 and cannot
+    # be parsed by Cargo 1.75). See audit.toml / deny.toml for details.
+    "RUSTSEC-2026-0037",
+    "RUSTSEC-2026-0185",
+    "RUSTSEC-2026-0338",
+    "RUSTSEC-2026-0339",
+    "RUSTSEC-2026-0340",
+    "RUSTSEC-2026-0342",
+    "RUSTSEC-2026-0523",
+    "RUSTSEC-2026-0524",
+    "RUSTSEC-2026-0538",
+    # time RFC2822 (RUSTSEC-2026-0009): fixed releases need edition2024
+    # time-core (Cargo 1.75 cannot parse); time is used via simple_asn1
+    # ASN.1 parsing only, never RFC2822. See deny.toml.
+    "RUSTSEC-2026-0009",
 ]

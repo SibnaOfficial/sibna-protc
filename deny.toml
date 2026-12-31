@@ -83,6 +83,14 @@ ignore = [
     # core/src and server/src); URLs processed are configured relay/server
     # endpoints, not attacker-controlled blob: URLs.
     "RUSTSEC-2026-0592",
+    # time RFC2822 stack exhaustion (RUSTSEC-2026-0009) - time 0.3.36
+    # Fixed in 0.3.47, which requires time-core 0.1.8 (edition2024) and
+    # deranged 0.5 — Cargo 1.75 cannot even parse those manifests
+    # (verified empirically). Exposure: `time` is transitive via
+    # simple_asn1 (jsonwebtoken), which parses ASN.1 UTCTime/
+    # GeneralizedTime only; no first-party code uses RFC2822 parsing
+    # (verified by grep for Rfc2822/format_description in core+server).
+    "RUSTSEC-2026-0009",
 ]
 
 # ─── Dependency bans ─────────────────────────────────

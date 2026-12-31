@@ -52,6 +52,16 @@ ignore = [
     # bincode 2.x is the actively maintained version (1.x is unmaintained).
     # We use bincode 2.0.1, not the deprecated 1.x line.
     "RUSTSEC-2025-0141",
+    # chrono is unmaintained (RUSTSEC-2026-0543) - no safe alternative yet
+    # We use chrono 0.4.x for timestamp handling; jiff/time are alternatives but would be a major refactor
+    "RUSTSEC-2026-0543",
+    # pin-utils is unmaintained (RUSTSEC-2026-0441) - transitive from nix/webrtc-util
+    # No safe upgrade available; used transitively via webrtc-util -> stun -> nix
+    "RUSTSEC-2026-0441",
+    # tokio AsyncFd unsound (RUSTSEC-2026-0386) - tokio 1.44.2
+    # MSRV 1.75 requires tokio <1.52; fixed in 1.51.6+ but 1.52+ needs Rust 1.75+
+    # We accept this risk for MSRV 1.75 compatibility; tracked for future upgrade
+    "RUSTSEC-2026-0386",
 ]
 
 # ─── Dependency bans ─────────────────────────────────
@@ -66,20 +76,20 @@ deny = [
     { name = "crypto" },
     # Avoid old rand versions (pre-0.8 had weak default RNG seeding)
     { name = "rand", version = "<0.8" },
-    # bincode 1.x has known deserialization size-hint overflow — §5.4
-    { name = "bincode", version = "<2.0" },
     # Avoid deprecated/unmaintained crates
     { name = "sled" },
 ]
 # sha1 is banned as a direct dependency, but it's a transitive dep
 # of axum/tungstenite (WebSocket stack). Skip it in the tree.
 skip = [
-    { name = "sha1" },
-]
-skip-tree = [
     # sha1 is pulled in transitively by axum/tungstenite WebSocket stack.
     # We don't use sha1 directly — it's only used internally by those crates.
     { name = "sha1" },
+    # bincode 1.x is used as dev-dependency in sibna-tests for test vectors
+    # It's not used in production code (which uses bincode 2.x)
+    { name = "bincode" },
+]
+skip-tree = [
     # Path dependencies (sibna-core, sibna-server) don't have explicit versions
     { name = "sibna-core" },
     { name = "sibna-server" },

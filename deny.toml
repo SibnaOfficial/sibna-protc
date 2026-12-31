@@ -62,6 +62,27 @@ ignore = [
     # MSRV 1.75 requires tokio <1.52; fixed in 1.51.6+ but 1.52+ needs Rust 1.75+
     # We accept this risk for MSRV 1.75 compatibility; tracked for future upgrade
     "RUSTSEC-2026-0386",
+    # lz4_flex block-decode leak (RUSTSEC-2026-0041) - lz4_flex 0.10.0
+    # Advisory: "Only the block-based APIs are affected. All frame APIs are
+    # unaffected." Sibna uses ONLY frame APIs (compress_prepend_size /
+    # decompress_size_prepended in core/src/iot.rs). Fixed releases
+    # 0.11.6+/0.12.1+ depend on twox-hash 2.x, which uses APIs stabilized
+    # after Rust 1.75 (split_first_chunk, lint reasons) and cannot build
+    # under MSRV 1.75.
+    "RUSTSEC-2026-0041",
+    # rustls-pemfile unmaintained (RUSTSEC-2025-0134) - transitive via reqwest 0.12.9
+    # Archived thin wrapper around rustls-pki-types PEM parser; no known
+    # vulnerability. reqwest is pinned at 0.12.9 for MSRV 1.75-compatible
+    # quinn/hyper-rustls versions (newer reqwest pulls rustls-pemfile-free
+    # trees that require newer Rust). Revisit when MSRV is raised.
+    "RUSTSEC-2025-0134",
+    # url blob: origin stack overflow (RUSTSEC-2026-0592) - url 2.5.4
+    # Fixed in url 2.5.9, which requires icu4x 2.x (edition2024) and cannot
+    # build under MSRV 1.75. Exposure: no first-party code calls
+    # Url::origin() or url::quirks::origin() (verified by grep over
+    # core/src and server/src); URLs processed are configured relay/server
+    # endpoints, not attacker-controlled blob: URLs.
+    "RUSTSEC-2026-0592",
 ]
 
 # ─── Dependency bans ─────────────────────────────────

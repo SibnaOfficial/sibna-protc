@@ -1,6 +1,7 @@
 # cargo-audit configuration
-# Run: cargo audit --deny warnings
-# https://github.com/rustsec/rustsec/blob/main/cargo-audit/audit.toml.example
+# Run: cargo audit
+# https://github.com/RustSec/rustsec/blob/main/cargo-audit/audit.toml.example
+# Mirrored in .cargo/audit.toml; see deny.toml for full justification.
 
 [advisories]
 ignore = [
@@ -12,4 +13,15 @@ ignore = [
     "RUSTSEC-2025-0057",
     # `instant` is a transitive dep. Tracked for removal when upstream updates.
     "RUSTSEC-2024-0384",
+    # lz4_flex block-decode leak (RUSTSEC-2026-0041): advisory affects block
+    # APIs only; Sibna uses frame APIs only (core/src/iot.rs). Fixed releases
+    # require twox-hash 2.x (Rust >= 1.77 APIs), incompatible with MSRV 1.75.
+    "RUSTSEC-2026-0041",
+    # rustls-pemfile unmaintained (RUSTSEC-2025-0134): archived thin wrapper
+    # around rustls-pki-types PEM parser; no known vulnerability.
+    "RUSTSEC-2025-0134",
+    # url blob: origin stack overflow (RUSTSEC-2026-0592): fixed in url 2.5.9
+    # which requires icu4x 2.x (edition2024), incompatible with MSRV 1.75.
+    # No first-party code calls Url::origin()/quirks::origin().
+    "RUSTSEC-2026-0592",
 ]

@@ -1,0 +1,18 @@
+# cargo-audit configuration
+# Mirrors the advisory ignores in deny.toml (see there for full justification).
+# These three advisories are accepted because the fixed releases cannot
+# build under the project's MSRV (Rust 1.75), and first-party code does
+# not exercise the affected APIs:
+# - RUSTSEC-2026-0041 (lz4_flex): block APIs only; Sibna uses frame APIs only.
+# - RUSTSEC-2025-0134 (rustls-pemfile): unmaintained, no known vulnerability.
+# - RUSTSEC-2026-0592 (url): Url::origin() stack overflow; never called
+#   on untrusted input in first-party code.
+[advisories]
+ignore = [
+    "RUSTSEC-2025-0141",
+    "RUSTSEC-2025-0057",
+    "RUSTSEC-2024-0384",
+    "RUSTSEC-2026-0041",
+    "RUSTSEC-2025-0134",
+    "RUSTSEC-2026-0592",
+]

@@ -233,12 +233,15 @@ fn test_external_anchor_detects_rollback() {
     )
     .unwrap();
 
-    // Manually set counter to 5 (simulating counter was rolled forward then payload rolled back)
+    // Forge a v2 counter claiming seq=5 with a zero MAC (attacker without
+    // the encryption key cannot produce a valid counter HMAC).
     let counter_path = path.with_extension("counter");
-    std::fs::write(&counter_path, 5u64.to_le_bytes()).unwrap();
+    let mut forged = Vec::with_capacity(40);
+    forged.extend_from_slice(&5u64.to_le_bytes());
+    forged.extend_from_slice(&[0u8; 32]);
+    std::fs::write(&counter_path, &forged).unwrap();
 
-    // Now load - payload has seq=3, counter says 5
-    // Should fail because 3 < 5 (rollback detected via local counter)
+    // Now load - payload has seq=3; forged counter must be rejected on MAC.
     let result = SecureStorage::load_context(&path, &encryption_key, Some(&anchor));
     assert!(
         result.is_err(),
@@ -425,4 +428,159 @@ fn test_securecontext_save_load_uses_anchor() {
 
     // Anchor fetch should be called
     assert_eq!(anchor.get_fetched(), 1);
+}
+
+/// Anchor whose fetch/push always fail (fail-closed behaviour checks).
+struct FailingAnchor;
+
+impl ExternalAnchor for FailingAnchor {
+    fn fetch_anchor(&self, _device_id: u64) -> sibna_core::ProtocolResult<Option<u64>> {
+        Err(sibna_core::ProtocolError::StorageError)
+    }
+    fn push_anchor(
+        &self,
+        _device_id: u64,
+        _sequence_number: u64,
+    ) -> sibna_core::ProtocolResult<()> {
+        Err(sibna_core::ProtocolError::StorageError)
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+}
+
+fn fresh_parts() -> (
+    [u8; 32],
+    [u8; 32],
+    KeyStore,
+    SessionManager,
+    GroupManager,
+    [u8; 16],
+) {
+    let encryption_key = sibna_core::crypto::KeyGenerator::generate_key().unwrap();
+    let salt = [0x42u8; 32];
+    let keystore = KeyStore::new().unwrap();
+    let sessions = SessionManager::new(Config::default()).unwrap();
+    let groups = GroupManager::new(&encryption_key).unwrap();
+    let device_id = [0x11u8; 16];
+    (*encryption_key, salt, keystore, sessions, groups, device_id)
+}
+
+fn save_seq(
+    path: &std::path::Path,
+    encryption_key: &[u8; 32],
+    salt: &[u8; 32],
+    keystore: &KeyStore,
+    sessions: &SessionManager,
+    groups: &GroupManager,
+    seq: u64,
+    device_id: [u8; 16],
+) {
+    SecureStorage::save_context(
+        path,
+        encryption_key,
+        salt,
+        keystore,
+        sessions,
+        groups,
+        seq,
+        device_id,
+        None,
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_missing_counter_rejected() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    let (k, salt, ks, sm, gm, dev) = fresh_parts();
+    save_seq(&path, &k, &salt, &ks, &sm, &gm, 1, dev);
+
+    // Deleting the counter must fail closed (previously accepted).
+    std::fs::remove_file(path.with_extension("counter")).unwrap();
+    assert!(SecureStorage::load_context(&path, &k, None).is_err());
+}
+
+#[test]
+fn test_tampered_counter_mac_rejected() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    let (k, salt, ks, sm, gm, dev) = fresh_parts();
+    save_seq(&path, &k, &salt, &ks, &sm, &gm, 1, dev);
+
+    // Flip a MAC byte: load must refuse.
+    let counter_path = path.with_extension("counter");
+    let mut bytes = std::fs::read(&counter_path).unwrap();
+    assert_eq!(bytes.len(), 40, "v2 counter is seq(8) || mac(32)");
+    bytes[39] ^= 0xFF;
+    std::fs::write(&counter_path, &bytes).unwrap();
+    assert!(SecureStorage::load_context(&path, &k, None).is_err());
+}
+
+#[test]
+fn test_anchor_fetch_failure_rejected() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    let (k, salt, ks, sm, gm, dev) = fresh_parts();
+    save_seq(&path, &k, &salt, &ks, &sm, &gm, 1, dev);
+
+    // Fail-closed: an available anchor whose fetch errors refuses the load.
+    assert!(SecureStorage::load_context(&path, &k, Some(&FailingAnchor)).is_err());
+}
+
+#[test]
+fn test_anchor_push_failure_fails_save() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    let (k, salt, ks, sm, gm, dev) = fresh_parts();
+
+    // Fail-safe: a save whose anchor push fails must report failure.
+    let result = SecureStorage::save_context(
+        &path,
+        &k,
+        &salt,
+        &ks,
+        &sm,
+        &gm,
+        1,
+        dev,
+        Some(&FailingAnchor),
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn test_crash_window_recovery_and_rollback_rejection() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    let (k, salt, ks, sm, gm, dev) = fresh_parts();
+    let manifest_path = path.with_extension("manifest");
+
+    // seq=5 state, snapshot its files.
+    save_seq(&path, &k, &salt, &ks, &sm, &gm, 5, dev);
+    let blob5 = std::fs::read(&path).unwrap();
+    let manifest5 = std::fs::read(&manifest_path).unwrap();
+
+    // seq=6 state.
+    save_seq(&path, &k, &salt, &ks, &sm, &gm, 6, dev);
+    let blob6 = std::fs::read(&path).unwrap();
+    assert_ne!(blob5, blob6);
+
+    // Rollback direction: old blob (seq=5) under new manifest (seq=6)
+    // must be rejected.
+    std::fs::write(&path, &blob5).unwrap();
+    assert!(
+        SecureStorage::load_context(&path, &k, None).is_err(),
+        "old blob under new manifest must be rejected"
+    );
+
+    // Crash-window direction: new blob (seq=6) under old manifest (seq=5)
+    // simulates a crash after the blob rename but before the manifest
+    // rename. The authentic newer blob must be recovered, not bricked.
+    std::fs::write(&path, &blob6).unwrap();
+    std::fs::write(&manifest_path, &manifest5).unwrap();
+    let (payload, _) = SecureStorage::load_context(&path, &k, None)
+        .expect("crash-window recovery should accept the newer authentic blob");
+    assert_eq!(payload.sequence_number, 6);
 }

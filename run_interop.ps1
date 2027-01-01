@@ -42,6 +42,8 @@ Write-Host "Repo root:         $REPO_ROOT" -ForegroundColor Cyan
 function Cleanup-Fixtures {
     Remove-Item -Path $PY_CT_PATH -ErrorAction SilentlyContinue
     Remove-Item -Path $RUST_CT_PATH -ErrorAction SilentlyContinue
+    Remove-Item -Path (Join-Path $TMP "sibna_py_group.json") -ErrorAction SilentlyContinue
+    Remove-Item -Path (Join-Path $TMP "sibna_rust_group.json") -ErrorAction SilentlyContinue
 }
 
 # ---- Step 0: Clean up stale fixtures ---------------------------------------
@@ -87,6 +89,34 @@ try {
         exit $LASTEXITCODE
     }
     Write-Host "OK: Python decrypted Rust ciphertexts." -ForegroundColor Green
+
+    # ---- Step 5: Python generates fresh group fixtures ------------------------
+    Write-Host "`n[5/8] Python: generating group fixtures for Rust..." -ForegroundColor Yellow
+    Set-Location $PY_SDK_DIR
+    & python -m pytest tests/test_group_interop.py::test_python_generates_fixtures_for_rust -m interop -v
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "FAIL: Python group fixture generation exited with code $LASTEXITCODE" -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
+
+    # ---- Step 6: Rust installs Python distribution, decrypts, writes its own -
+    Write-Host "`n[6/8] Rust: decrypting Python group fixtures + writing Rust group fixtures..." -ForegroundColor Yellow
+    Set-Location $CORE_DIR
+    & cargo test --test test_python_group_interop
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "FAIL: Rust group interop tests exited with code $LASTEXITCODE" -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
+
+    # ---- Step 7: Python installs Rust distribution and decrypts ----------------
+    Write-Host "`n[7/8] Python: decrypting Rust group fixtures..." -ForegroundColor Yellow
+    Set-Location $PY_SDK_DIR
+    & python -m pytest tests/test_group_interop.py::test_python_decrypts_rust_group_fixtures -m interop -v
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "FAIL: Python Rust-group decryption exited with code $LASTEXITCODE" -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
+    Write-Host "OK: Python decrypted Rust group fixtures." -ForegroundColor Green
 
     Write-Host "`n=== ALL INTEROP TESTS PASSED ===" -ForegroundColor Green
     exit 0

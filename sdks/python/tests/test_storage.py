@@ -61,6 +61,60 @@ def test_storage_blob_tamper_rejected():
             store.load(path)
 
 
+def test_storage_missing_counter_rejected():
+    store = _make_storage()
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "store.bin")
+        store.save(path, {"sessions": {}, "groups": {}}, sequence_number=1)
+        # Deleting the (authenticated) counter must fail closed.
+        os.remove(path + ".counter")
+        with pytest.raises(StorageError):
+            store.load(path)
+
+
+def test_storage_tampered_counter_rejected():
+    store = _make_storage()
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "store.bin")
+        store.save(path, {"sessions": {}, "groups": {}}, sequence_number=1)
+        # Flip a MAC byte in the v2 counter (seq || HMAC).
+        with open(path + ".counter", "r+b") as f:
+            f.seek(39)
+            f.write(b"\xff" if f.read(1) != b"\xff" else b"\x00")
+        with pytest.raises(StorageError):
+            store.load(path)
+
+
+def test_storage_crash_window_recovery():
+    store = _make_storage()
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "store.bin")
+        store.save(path, {"v": 5}, sequence_number=5)
+        with open(path, "rb") as f:
+            blob5 = f.read()
+        with open(path + ".manifest", "rb") as f:
+            manifest5 = f.read()
+        store.save(path, {"v": 6}, sequence_number=6)
+        with open(path, "rb") as f:
+            blob6 = f.read()
+
+        # Rollback direction: old blob (seq=5) under new manifest (seq=6).
+        with open(path, "wb") as f:
+            f.write(blob5)
+        with pytest.raises(StorageError):
+            store.load(path)
+
+        # Crash-window direction: new blob (seq=6) under old manifest
+        # (seq=5) simulates a crash between blob and manifest renames.
+        # The authentic newer blob must be recovered, not bricked.
+        with open(path, "wb") as f:
+            f.write(blob6)
+        with open(path + ".manifest", "wb") as f:
+            f.write(manifest5)
+        payload, _ = store.load(path)
+        assert payload["sequence_number"] == 6
+
+
 def test_storage_rollback_rejected():
     store = _make_storage()
     with tempfile.TemporaryDirectory() as d:

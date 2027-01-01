@@ -92,7 +92,7 @@ pub mod wasm;
 // Re-exports
 pub use crypto::*;
 pub use error::{ProtocolError, ProtocolResult};
-pub use group::{GroupManager, GroupMessage, GroupSession, SenderKey};
+pub use group::{GroupManager, GroupMessage, GroupSession, SenderKey, SenderKeyMessage};
 pub use handshake::*;
 pub use keystore::*;
 pub use ratchet::*;
@@ -831,6 +831,40 @@ impl SecureContext {
             .get_group_mut(&message.group_id)
             .ok_or_else(|| ProtocolError::InvalidState)?;
         group.decrypt(message, sender_public_key)
+    }
+
+    /// Rotate our sender key for a group (explicit). After rotating, the
+    /// caller MUST distribute the new key via
+    /// `create_group_key_distribution` — receivers cannot decrypt new-key
+    /// messages until they install the distribution message.
+    pub fn rotate_group_sender_key(&self, group_id: &[u8; 32]) -> ProtocolResult<()> {
+        if !self.config.enable_group_messaging {
+            return Err(ProtocolError::InvalidState);
+        }
+        let mut groups = self.groups.write();
+        let group = groups
+            .get_group_mut(group_id)
+            .ok_or_else(|| ProtocolError::InvalidState)?;
+        group.rotate_sender_key()
+    }
+
+    /// Create signed sender-key distribution messages for the given
+    /// recipients (their X25519 public keys) under our group sender key.
+    pub fn create_group_key_distribution(
+        &self,
+        group_id: &[u8; 32],
+        recipients_x25519: &[[u8; 32]],
+    ) -> ProtocolResult<Vec<SenderKeyMessage>> {
+        if !self.config.enable_group_messaging {
+            return Err(ProtocolError::InvalidState);
+        }
+        let identity = self.get_identity()?;
+        let seed = identity.ed25519_secret.ok_or(ProtocolError::InvalidState)?;
+        let groups = self.groups.read();
+        let group = groups
+            .get_group(group_id)
+            .ok_or_else(|| ProtocolError::InvalidState)?;
+        group.create_key_distribution(identity.ed25519_public, &seed, recipients_x25519)
     }
 
     /// Add member to group

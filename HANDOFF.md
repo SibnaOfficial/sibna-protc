@@ -71,14 +71,26 @@ deterministic test-only (`SHA256(name)`) — **not production identities**.
 
 ## Known remaining gaps (honest list — do not claim fixed)
 
-1. **Group cross-implementation vectors**: wire formats now match (v2), but
-   no committed Rust↔Python distribution test vectors exist yet. Rust group
-   receive lacks Python's skipped-key cache.
-2. **`tests/attack_tests.rs`** (sibna-tests): heavy 12-vector suite with a
-   600 s internal timeout; run it explicitly with a fresh server build:
-   `cargo test -p sibna-tests --test attack_tests`.
-3. **MSRV 1.75** is restored via the tracked lockfile but was only
-   toolchain-verified on 1.92.
+1. **Rust group receive lacks Python's skipped-key cache**: out-of-order
+   group messages that Python accepts may be rejected by a Rust receiver.
+   (Group wire formats, distribution, and crypto ARE now cross-verified —
+   see Fixed §4 below.)
+2. **Storage triple-replay without an external anchor**: with no
+   `ExternalAnchor` configured (the default), an attacker who snapshots
+   blob+manifest+counter together can still replay that triple — no
+   purely local scheme can prevent this. Deleting/rewinding/forging the
+   counter alone IS detected (authenticated, mandatory counter). With a
+   server anchor configured, loads fail closed on anchor errors and
+   replayed triples are detected. See Fixed §5 below.
+3. **`tests/attack_tests.rs`** (sibna-tests): heavy suite; run it explicitly
+   with a fresh server build: `cargo test -p sibna-tests --test attack_tests`.
+   Fuzzing/MIRI/Kani/offensive jobs in CI run only on schedule/dispatch,
+   not on push.
+4. **MSRV 1.75**: CI now builds core+server and runs core lib tests on
+   real Rust 1.75.0 (`--locked --ignore-rust-version`); some dependencies
+   (e.g. bincode 2.0.x) declare a higher rust-version but are verified to
+   build on 1.75. A few advisories are pinned to MSRV-compatible releases
+   and documented in `deny.toml`/`audit.toml`.
 
 ---
 
@@ -104,7 +116,39 @@ deterministic test-only (`SHA256(name)`) — **not production identities**.
    - **Python**: `AsyncSibnaClient.send_dummy()` + `start_cover_traffic_loop()` (Poisson intervals)
    - Verified: `cargo test -p sibna-tests --test cover_traffic_tests` (1 passed)
 
-### 4. FFI Safety — **HARDENED**
+### 4. Group Interop, Mandatory Signing, Explicit Rotation — **FIXED (2027-01-01)**
+   - **Canonical `GroupMessage` format** (manual, both sides byte-identical;
+     Rust previously used bincode and Python rejected its messages):
+     `group_id || key_id || msg_num || epoch || timestamp || ct_len || ct || sig_len || sig`
+   - **Mandatory Ed25519 signing** on encrypt (Rust + Python fail closed
+     without a signing key/identity). **Distribution freshness** enforced
+     both sides (≤300 s future / ≤3600 s old); Rust `process_key_distribution`
+     now calls `validate()` and DH uses the *signed* ephemeral key (out-of-band
+     parameter must agree).
+   - **Explicit rotation only**: `encrypt` fails closed at the 1000-message
+     bound/expiry instead of silently rotating; `rotate_sender_key()` +
+     `create_key_distribution()` (Rust) / `get_key_distribution_message()`
+     (Python) are the redistribution path. `remove_member` no longer rotates.
+   - **Committed cross-language vectors** (`tests/group_interop_vectors.json`)
+     verified by both implementations, plus runtime fixture exchange in
+     `run_interop.sh/.ps1` (steps 5–7). Verified: Rust group tests (11),
+     Python group tests (10), interop runner green both directions.
+
+### 5. Storage Rollback Hardening + Atomic Writes — **FIXED (2027-01-01)**
+   - Counter is now **HMAC-authenticated and mandatory** (40-byte v2 format);
+     missing/malformed/forged counters refuse the load (fail closed).
+     Legacy plaintext 8-byte counters are rejected — stores saved by older
+     builds must be re-saved from a recovered context or recreated.
+   - **Atomic write order**: blob rename → manifest rename → counter rename
+     → anchor push (push failure now fails the save). Manifest/counter
+     writes are temp-file+rename. A crash between blob and manifest renames
+     is **recovered** on load (authentic newer blob + stale manifest)
+     instead of bricking the store; the reverse direction is rejected.
+   - **External anchor fails closed**: fetch errors refuse the load; push
+     errors fail the save (previously both were silently ignored).
+   - Verified: Rust storage-anchor tests (11), Python storage tests (7).
+
+### 6. FFI Safety — **HARDENED**
    - All exports `unsafe extern "C"`
    - Slice validation: `ffi_slice`/`ffi_slice_mut` (null/cap/overflow)
    - Panic containment: `catch_unwind` on encrypt/decrypt/session

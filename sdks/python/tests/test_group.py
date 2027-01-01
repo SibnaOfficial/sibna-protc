@@ -34,20 +34,19 @@ def test_group_encrypt_decrypt_roundtrip():
 
 def test_group_sender_key_chain_advances():
     group = GroupSession.create()
-    m1 = group.encrypt(b"one")
-    m2 = group.encrypt(b"two")
+    sender = Ed25519KeyPair()
+    m1 = group.encrypt(b"one", signing_identity=sender)
+    m2 = group.encrypt(b"two", signing_identity=sender)
     assert m1.message_number == 0
     assert m2.message_number == 1
 
 
 def test_group_unsigned_message_rejected():
+    # Signing is mandatory: encrypt without an identity fails closed
+    # instead of producing an unsigned message.
     group = GroupSession.create()
-    sender = Ed25519KeyPair()
-    msg = group.encrypt(b"hello")  # no signing identity -> unsigned
-    receiver = GroupSession.create(group.group_id)
-    receiver._sender_keys[sender.public_key] = group._sender_key
     with pytest.raises(CryptoError):
-        receiver.decrypt(msg, sender.public_key)
+        group.encrypt(b"hello")
 
 
 def test_group_tampered_signature_rejected():

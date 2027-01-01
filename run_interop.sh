@@ -31,7 +31,7 @@ CORE_DIR="${REPO_ROOT}/core"
 # Safe cleanup on exit (success or failure). Removes only the interop fixtures
 # we own, never the caller's broader temp directory.
 cleanup() {
-    rm -f "${PY_CT_PATH}" "${RUST_CT_PATH}"
+    rm -f "${PY_CT_PATH}" "${RUST_CT_PATH}" "${TMP}/sibna_py_group.json" "${TMP}/sibna_rust_group.json"
 }
 trap cleanup EXIT
 
@@ -80,6 +80,31 @@ echo "[3/5] Python: decrypting Rust-generated ciphertexts..."
     python -m pytest tests/test_ratchet_python_to_rust_interop.py::test_python_decrypts_rust_generated_ciphertexts -m interop -v
 )
 echo "OK: Python decrypted Rust ciphertexts."
+
+# ---- Step 5: Python generates fresh group fixtures ---------------------------
+echo ""
+echo "[5/8] Python: generating group fixtures for Rust..."
+(
+    cd "${PY_SDK_DIR}"
+    python -m pytest tests/test_group_interop.py::test_python_generates_fixtures_for_rust -m interop -v
+)
+
+# ---- Step 6: Rust installs Python distribution, decrypts, writes its own -----
+echo ""
+echo "[6/8] Rust: decrypting Python group fixtures + writing Rust group fixtures..."
+(
+    cd "${CORE_DIR}"
+    cargo test --test test_python_group_interop
+)
+
+# ---- Step 7: Python installs Rust distribution and decrypts ------------------
+echo ""
+echo "[7/8] Python: decrypting Rust group fixtures..."
+(
+    cd "${PY_SDK_DIR}"
+    python -m pytest tests/test_group_interop.py::test_python_decrypts_rust_group_fixtures -m interop -v
+)
+echo "OK: Python decrypted Rust group fixtures."
 
 echo ""
 echo "=== ALL INTEROP TESTS PASSED ==="

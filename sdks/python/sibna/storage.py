@@ -180,9 +180,15 @@ class SecureStorage:
         #  freshness must be anchored where an attacker cannot replay it).
         counter_path = path + ".counter"
         tmp_counter = counter_path + ".tmp"
+        # Counter v2: seq(8 LE) || HMAC-SHA256(mac_key,
+        #   b"SibnaStorageCounter_v1" || seq LE). The MAC binds the counter
+        # to the storage key: an attacker with filesystem write access can
+        # neither delete-and-rewind nor forge it (missing/malformed/wrong
+        # MAC all refuse the load — fail closed).
+        counter_mac = hmac_sha256(mac_key, b"SibnaStorageCounter_v1" + struct.pack("<Q", seq))
         try:
             with open(tmp_counter, "wb") as f:
-                f.write(struct.pack("<Q", seq))
+                f.write(struct.pack("<Q", seq) + counter_mac)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_counter, counter_path)
@@ -208,14 +214,16 @@ class SecureStorage:
         Returns ``(payload_dict, salt)``. Raises StorageError on any
         integrity/rollback failure.
 
-        Residual rollback limitation (audit F-06, documented honestly):
-        an attacker who snapshots the ENTIRE (blob, manifest) pair can
-        replay an older pair — both verify. Full protection requires
-        anchoring the sequence number outside the file pair (OS keychain,
-        monotonic counter service, or server-anchored sequence). What we
-        DO guarantee: mixing old blob with new manifest, tampering, and
-        sequence regressions inside a pair are all detected, and the
-        sequence number is now mandatory so the checks are meaningful.
+        Residual rollback limitation (documented honestly):
+        an attacker who snapshots the ENTIRE (blob, manifest, counter)
+        triple can replay an older triple — all verify. Full protection
+        requires anchoring the sequence number outside the file triple
+        (the server storage anchor via the relay client, an OS keychain,
+        or a hardware monotonic counter). What we DO guarantee: mixing
+        halves, tampering, deleting/rewinding/forging the (now
+        HMAC-authenticated, mandatory) counter, and sequence regressions
+        inside a pair are all detected; a crash between the blob and
+        manifest renames is recovered instead of bricking the store.
         """
         import json as _json
 
@@ -264,10 +272,12 @@ class SecureStorage:
         salt = data[8:40]
         encrypted = data[40:]
 
-        # Verify blob hash matches manifest
+        # Verify blob hash matches manifest. A mismatch is not immediately
+        # fatal: it also occurs when a crash interrupted save() after the
+        # blob replace but before the manifest replace. Resolved below,
+        # after decryption, via the authenticated payload sequence.
         actual_hash = sha256(encrypted)
-        if actual_hash != manifest_blob_hash:
-            raise StorageError("Blob hash mismatch — blob tampered")
+        blob_hash_mismatch = actual_hash != manifest_blob_hash
 
         # Decrypt (salt authenticated via AEAD associated data)
         try:
@@ -294,20 +304,33 @@ class SecureStorage:
         if payload["sequence_number"] < manifest_seq:
             raise StorageError("Rollback detected: sequence_number went backwards")
 
-        # Anti-rollback anchor (audit): old (blob, manifest) snapshot pairs
-        # both verify internally, so freshness is anchored in a separate
-        # counter file. A replayed old pair has a sequence <= the counter
-        # and is rejected.
+        if blob_hash_mismatch:
+            # Crash-window recovery: the blob is authentic (AEAD verified
+            # above) and NEWER than the manifest, so the manifest is the
+            # stale half. Accept; the next save regenerates a consistent
+            # manifest. Equal sequence with a wrong hash is tampering.
+            if payload["sequence_number"] == manifest_seq:
+                raise StorageError("Blob hash mismatch — blob tampered")
+
+        # Authenticated monotonic counter (mandatory, fail closed): a
+        # missing, malformed, or wrongly-MACed counter refuses the load.
+        # This closes delete-the-counter and rewind-the-counter attacks
+        # that a plaintext counter allowed.
         counter_path = path + ".counter"
-        counter = None
         try:
             with open(counter_path, "rb") as f:
-                raw = f.read(8)
-            if len(raw) == 8:
-                counter = struct.unpack("<Q", raw)[0]
-        except (FileNotFoundError, OSError):
-            counter = None
-        if counter is not None and payload["sequence_number"] < counter:
+                raw = f.read()
+        except OSError as exc:
+            raise StorageError("Storage counter missing/unreadable — refusing to load") from exc
+        if len(raw) != 40:
+            raise StorageError("Storage counter has invalid format — refusing to load")
+        counter = struct.unpack("<Q", raw[:8])[0]
+        expected_counter_mac = hmac_sha256(
+            mac_key, b"SibnaStorageCounter_v1" + struct.pack("<Q", counter)
+        )
+        if not _constant_time_bytes_eq(raw[8:40], expected_counter_mac):
+            raise StorageError("Storage counter HMAC verification failed — possible rollback")
+        if payload["sequence_number"] < counter:
             raise StorageError(
                 "Rollback detected: sequence did not advance beyond anchored counter"
             )

@@ -74,6 +74,40 @@ pub struct StorageManifest {
     pub manifest_mac: [u8; 32],
 }
 
+/// Domain separator for the counter-file HMAC.
+const COUNTER_MAC_DOMAIN: &[u8] = b"SibnaStorageCounter_v1";
+
+/// Counter file (v2) format: `sequence_number` (u64 LE) || HMAC-SHA256(
+/// key=encryption_key, msg=domain || device_id[16] || sequence_number LE).
+/// The MAC binds the counter to the storage key and device, so an attacker
+/// with filesystem write access can neither delete-and-rewind nor forge a
+/// counter value without the key. A missing or malformed counter is a hard
+/// load failure (fail closed).
+fn counter_mac(encryption_key: &[u8; 32], device_id: &[u8; 16], seq: u64) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let mut mac =
+        <Hmac<Sha256>>::new_from_slice(encryption_key).expect("HMAC accepts any key length");
+    mac.update(COUNTER_MAC_DOMAIN);
+    mac.update(device_id);
+    mac.update(&seq.to_le_bytes());
+    mac.finalize().into_bytes().into()
+}
+
+/// Write `bytes` to `path` atomically: write+fsync a sibling temp file,
+/// then rename over the destination.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> ProtocolResult<()> {
+    use std::io::Write;
+    let tmp_path = std::path::PathBuf::from(format!("{}.tmp", path.display()));
+    let mut file = std::fs::File::create(&tmp_path).map_err(|_| ProtocolError::StorageError)?;
+    file.write_all(bytes)
+        .map_err(|_| ProtocolError::StorageError)?;
+    file.sync_all().map_err(|_| ProtocolError::StorageError)?;
+    drop(file);
+    std::fs::rename(&tmp_path, path).map_err(|_| ProtocolError::StorageError)?;
+    Ok(())
+}
+
 /// Unified secure storage handler
 pub struct SecureStorage;
 
@@ -180,28 +214,38 @@ impl SecureStorage {
         let manifest_bytes = bincode::serde::encode_to_vec(&manifest, bincode::config::legacy())
             .map_err(|_| ProtocolError::SerializationError)?;
 
-        let manifest_path = path.with_extension("manifest");
-        std::fs::write(&manifest_path, manifest_bytes).map_err(|_| ProtocolError::StorageError)?;
-
+        // Write order (crash safety): blob first, then manifest, then the
+        // authenticated counter, then the external anchor. A crash before
+        // the blob rename leaves the previous consistent state untouched;
+        // a crash after the blob rename but before the manifest rename is
+        // detected and recovered on load (see load_context). The previous
+        // order (manifest before rename) could brick the store on crash.
         std::fs::rename(&tmp_path, path).map_err(|_| ProtocolError::StorageError)?;
 
-        // 5. Write monotonic counter OUTSIDE blob/manifest pair — an attacker
-        // who snapshots both files can still verify them internally, but the
-        // external counter prevents replay of an older pair.
-        let counter_path = path.with_extension("counter");
-        std::fs::write(&counter_path, &payload.sequence_number.to_le_bytes())
-            .map_err(|_| ProtocolError::StorageError)?;
+        let manifest_path = path.with_extension("manifest");
+        write_atomic(&manifest_path, &manifest_bytes)?;
 
-        // 6. Push to external anchor if available
+        // Authenticated monotonic counter OUTSIDE the blob/manifest pair.
+        let counter_path = path.with_extension("counter");
+        let mut counter_bytes = Vec::with_capacity(8 + 32);
+        counter_bytes.extend_from_slice(&payload.sequence_number.to_le_bytes());
+        counter_bytes.extend_from_slice(&counter_mac(
+            encryption_key,
+            &device_id,
+            payload.sequence_number,
+        ));
+        write_atomic(&counter_path, &counter_bytes)?;
+
+        // Push to the external anchor LAST, and fail the save if the push
+        // fails (fail-safe): a save that was not anchored must not be
+        // reported as successful, otherwise a later rollback could go
+        // undetected by the anchor.
         if let Some(anchor) = anchor {
             if anchor.is_available() {
                 // Derive u64 device_id from first 8 bytes of [u8;16]
                 let device_id_u64 =
                     u64::from_le_bytes(device_id[..8].try_into().unwrap_or([0u8; 8]));
-                if let Err(e) = anchor.push_anchor(device_id_u64, payload.sequence_number) {
-                    tracing::warn!("Failed to push storage anchor: {}", e);
-                    // Don't fail the save — local counter is still written
-                }
+                anchor.push_anchor(device_id_u64, payload.sequence_number)?;
             }
         }
 
@@ -212,8 +256,9 @@ impl SecureStorage {
     /// Load and decrypt the entire context from bytes.
     ///
     /// If `anchor` is provided and available, the loaded sequence number will be
-    /// verified against the external anchor. If the local sequence is <= the
-    /// anchored sequence, the load is rejected as a rollback attack.
+    /// verified against the external anchor (fail closed on fetch error).
+    /// If the local sequence is older than the anchored sequence, the load
+    /// is rejected as a rollback attack.
     pub fn load_context(
         path: &std::path::Path,
         encryption_key: &[u8; 32],
@@ -298,9 +343,11 @@ impl SecureStorage {
         sha2::Digest::update(&mut hasher, &encrypted);
         let actual_hash: [u8; 32] = sha2::Digest::finalize(hasher).into();
 
-        if manifest.blob_hash != actual_hash {
-            return Err(ProtocolError::StorageError); // Blob tampered
-        }
+        // A hash mismatch is not immediately fatal: it also occurs when a
+        // crash interrupted save_context after the blob rename but before
+        // the manifest rename. That case is resolved below, after decrypt,
+        // using the authenticated payload sequence number.
+        let blob_hash_mismatch = manifest.blob_hash != actual_hash;
 
         let plaintext = handler
             .decrypt(&encrypted, b"SibnaUnifiedStore_v1")
@@ -311,30 +358,72 @@ impl SecureStorage {
                 .map(|(v, _)| v)
                 .map_err(|_| ProtocolError::DeserializationError)?;
 
-        // 5. Verify monotonic counter outside blob/manifest pair — detects
-        // replay of an older (blob, manifest) snapshot that both verify
-        // internally.
-        let counter_path = path.with_extension("counter");
-        if let Ok(counter_bytes) = std::fs::read(&counter_path) {
-            if counter_bytes.len() == 8 {
-                let anchored = u64::from_le_bytes(counter_bytes.try_into().unwrap_or([0u8; 8]));
-                if payload.sequence_number < anchored {
-                    return Err(ProtocolError::StorageError); // Rollback via counter
-                }
-            }
-        }
-
-        // 4. Verify Sequence Number (Rollback Protection) - v3.0.2
+        // Rollback checks (payload is AEAD-authenticated at this point).
         if payload.sequence_number < manifest.sequence_number {
             return Err(ProtocolError::StorageError); // Rollback detected
         }
+        if blob_hash_mismatch {
+            // Crash-window recovery: the blob is authentic (AEAD verified
+            // above) and NEWER than the manifest, so the manifest is the
+            // stale half (crash between blob and manifest renames).
+            // Accept and let the next save regenerate a consistent
+            // manifest. Any other mismatch (older/equal sequence with a
+            // wrong hash) is tampering or rollback — refuse.
+            if payload.sequence_number == manifest.sequence_number {
+                return Err(ProtocolError::StorageError); // Blob tampered
+            }
+            tracing::warn!(
+                "Storage blob ahead of manifest (seq {} > {}) — recovering \
+                 from interrupted save; manifest will be regenerated on next save",
+                payload.sequence_number,
+                manifest.sequence_number
+            );
+        }
 
-        // 5. Verify against external anchor if available
+        // Authenticated monotonic counter (mandatory, fail closed): a
+        // missing, malformed, or wrongly-MACed counter refuses the load.
+        // This closes delete-the-counter and rewind-the-counter attacks
+        // that a plaintext counter allowed.
+        let counter_path = path.with_extension("counter");
+        let counter_bytes = match std::fs::read(&counter_path) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::error!(
+                    "Storage counter missing/unreadable at {:?} ({}) — refusing to load",
+                    counter_path,
+                    e
+                );
+                return Err(ProtocolError::StorageError);
+            }
+        };
+        if counter_bytes.len() != 40 {
+            tracing::error!(
+                "Storage counter has invalid format ({} bytes, expected 40) — refusing to load",
+                counter_bytes.len()
+            );
+            return Err(ProtocolError::StorageError);
+        }
+        let counter_seq = u64::from_le_bytes(counter_bytes[..8].try_into().unwrap_or([0u8; 8]));
+        let expected_counter_mac = counter_mac(encryption_key, &payload.device_id, counter_seq);
+        if counter_bytes[8..40]
+            .ct_eq(&expected_counter_mac)
+            .unwrap_u8()
+            == 0
+        {
+            tracing::error!("Storage counter HMAC verification failed — possible rollback attack");
+            return Err(ProtocolError::StorageError);
+        }
+        if payload.sequence_number < counter_seq {
+            return Err(ProtocolError::StorageError); // Rollback via counter
+        }
+
+        // External anchor (fail closed when configured): a fetch error or a
+        // payload older than the anchored sequence both refuse the load.
         if let Some(anchor) = anchor {
             if anchor.is_available() {
                 let device_id_u64 =
                     u64::from_le_bytes(payload.device_id[..8].try_into().unwrap_or([0u8; 8]));
-                if let Ok(Some(anchored_seq)) = anchor.fetch_anchor(device_id_u64) {
+                if let Some(anchored_seq) = anchor.fetch_anchor(device_id_u64)? {
                     if payload.sequence_number < anchored_seq {
                         tracing::error!(
                             "External anchor rollback detected: local_seq={} < anchored_seq={}",

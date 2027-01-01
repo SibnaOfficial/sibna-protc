@@ -17,9 +17,21 @@ associated data = group_id. The signature (Ed25519) covers
 ``signable_bytes() = group_id || sender_key_id || message_number || epoch ||
 timestamp || SHA-256(ciphertext)``.
 
-Key distribution (SenderKeyMessage) binds: group_id, sender public key,
-encrypted sender key, key_id, timestamp, and an Ed25519 signature over
-``group_id || key_id(4 LE) || encrypted_key || timestamp(8 LE)``.
+Key distribution (SenderKeyMessage, wire format v2) binds group_id, sender
+public key, recipient public key, ephemeral public key, key_id,
+sender_message_number, timestamp and the encrypted chain key under an
+Ed25519 signature with domain ``SibnaGroupKeyDistribute_v2\\x00`` (see
+`SenderKeyMessage.signable_bytes`). Distribution messages carry a freshness
+window (not older than 3600 s, not more than 300 s in the future), enforced
+on install by both implementations.
+
+Signing is mandatory: `GroupSession.encrypt` requires a signing identity
+and fails closed without one (unsigned group messages are rejected by
+receivers). Sender-key rotation is explicit: `encrypt` fails closed when
+the per-key message bound (1000) is reached or the key has expired — the
+caller must call `rotate_sender_key()` and redistribute via
+`get_key_distribution_message()`. Neither `encrypt` nor `remove_member`
+rotates silently (that previously stranded receivers on the old key).
 """
 
 from __future__ import annotations
@@ -392,9 +404,23 @@ class GroupSession:
         self.members = [k for k in self.members if k != public_key]
         self._sender_keys.pop(public_key, None)
         self.epoch += 1
-        # Immediate rotation for future secrecy.
-        if self._sender_key is not None:
-            self._sender_key = SenderKey.generate(key_id=self._sender_key.key_id + 1)
+        # NOTE: the sender key is intentionally NOT rotated here. Rotating
+        # without redistributing the new chain key would strand remaining
+        # members. The caller MUST call rotate_sender_key() followed by
+        # get_key_distribution_message() for the remaining members
+        # immediately after a removal (future-secrecy requirement).
+        self.last_activity = time.time()
+
+    def rotate_sender_key(self) -> None:
+        """Rotate our sender key to a fresh chain key (explicit).
+
+        After rotating, distribute the new key via
+        `get_key_distribution_message` — receivers cannot decrypt new-key
+        messages until they install the distribution message.
+        """
+        if self._sender_key is None:
+            raise CryptoError("No sender key — initialize group first")
+        self._sender_key = SenderKey.generate(key_id=self._sender_key.key_id + 1)
         self.last_activity = time.time()
 
     # ── Sender operations ───────────────────────────────────────────
@@ -402,10 +428,27 @@ class GroupSession:
     def encrypt(
         self, plaintext: bytes, signing_identity: Optional[Ed25519KeyPair] = None
     ) -> GroupMessage:
+        """Encrypt and sign a group message.
+
+        Signing is MANDATORY: without `signing_identity` this fails closed
+        (receivers reject unsigned messages, so producing one would be a
+        silent footgun). If the sender key reached its 1000-message bound
+        it also fails closed — call `rotate_sender_key()` and redistribute
+        via `get_key_distribution_message()` instead of rotating silently.
+        """
         if len(plaintext) > MAX_GROUP_MESSAGE_SIZE:
             raise CryptoError("Group message too large")
         if self._sender_key is None:
             raise CryptoError("No sender key — initialize group first")
+        if signing_identity is None:
+            raise CryptoError(
+                "signing_identity is required — unsigned group messages are not produced"
+            )
+        if self._sender_key.message_number > 1000:
+            raise CryptoError(
+                "Sender key rotation required (1000-message limit) — "
+                "call rotate_sender_key() and redistribute the key"
+            )
 
         message_key = self._sender_key.next_message_key()
         nonce = os.urandom(C.NONCE_LENGTH)
@@ -422,9 +465,7 @@ class GroupSession:
             timestamp=int(time.time()),
             sender_signature=b"",
         )
-        if signing_identity is not None:
-            sig = signing_identity.sign(message.signable_bytes())
-            message.sender_signature = sig
+        message.sender_signature = signing_identity.sign(message.signable_bytes())
 
         self.last_activity = time.time()
         return message
@@ -479,6 +520,14 @@ class GroupSession:
         """
         if not msg.verify_signature():
             raise CryptoError("Invalid signature on key distribution message")
+        # Freshness window (mirrors Rust SenderKeyMessage::validate):
+        # reject future-dated (>300 s) and stale (>3600 s) distributions.
+        now = int(time.time())
+        ts = int(msg.timestamp)
+        if ts > now + 300:
+            raise CryptoError("Key distribution timestamp too far in the future")
+        if now > ts + 3600:
+            raise CryptoError("Expired key distribution message")
         if msg.group_id != self.group_id:
             raise CryptoError("Key distribution for a different group")
         if expected_sender is not None and msg.sender_public_key != expected_sender:

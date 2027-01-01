@@ -162,7 +162,11 @@ impl SenderKey {
 
     /// Rotate to a new key
     pub fn rotate(&mut self) -> ProtocolResult<()> {
-        let new_key = Self::new(self.key_id.wrapping_add(1))?;
+        let new_key_id = self
+            .key_id
+            .checked_add(1)
+            .ok_or(ProtocolError::MessageNumberOverflow)?;
+        let new_key = Self::new(new_key_id)?;
         *self = new_key;
         Ok(())
     }
@@ -511,22 +515,91 @@ impl GroupSession {
         self.sender_keys.remove(public_key);
         self.epoch += 1;
 
-        // Immediate key rotation on member removal.
-        // This is critical for "Future Secrecy" within the group context.
-        // A removed member must NOT be able to decrypt future messages.
-        if let Some(ref mut sk) = self.our_sender_key {
-            sk.rotate()?;
-        }
+        // NOTE: the sender key is intentionally NOT rotated here. Rotating
+        // without redistributing the new chain key to the remaining
+        // members would make all future messages undecryptable for them.
+        // The caller MUST call rotate_sender_key() followed by
+        // create_key_distribution() for the remaining members immediately
+        // after a removal (future-secrecy requirement); until then this
+        // session must not be used to encrypt.
 
         self.touch();
         Ok(())
     }
 
-    /// Encrypt a group message
+    /// Rotate our sender key to a fresh chain key (explicit; see `encrypt`).
+    pub fn rotate_sender_key(&mut self) -> ProtocolResult<()> {
+        let sender_key = self
+            .our_sender_key
+            .as_mut()
+            .ok_or_else(|| ProtocolError::InvalidState)?;
+        sender_key.rotate()?;
+        self.touch();
+        Ok(())
+    }
+
+    /// Create signed sender-key distribution messages for `recipients`
+    /// (their X25519 public keys), mirroring the Python SDK.
+    ///
+    /// Must be called after `rotate_sender_key()` (key_id changed) and at
+    /// group join, and the returned messages delivered to recipients who
+    /// install them via `process_key_distribution`.
+    pub fn create_key_distribution(
+        &self,
+        sender_ed25519_pub: [u8; 32],
+        signing_seed: &[u8; 32],
+        recipients_x25519: &[[u8; 32]],
+    ) -> ProtocolResult<Vec<SenderKeyMessage>> {
+        let sender_key = self
+            .our_sender_key
+            .as_ref()
+            .ok_or_else(|| ProtocolError::InvalidState)?;
+        let mut out = Vec::with_capacity(recipients_x25519.len());
+        for recip in recipients_x25519 {
+            let recip_pub = PublicKey::from(*recip);
+            crate::crypto::validate_public_key(recip).map_err(|_| ProtocolError::InvalidKey)?;
+            let ephemeral = StaticSecret::random_from_rng(&mut rand::thread_rng());
+            let ephemeral_pub = PublicKey::from(&ephemeral);
+            let shared = ephemeral.diffie_hellman(&recip_pub);
+            let mut enc_key = [0u8; 32];
+            Hkdf::<Sha256>::new(None, shared.as_bytes())
+                .expand(b"SibnaGroupKeyDistribute_v3", &mut enc_key)
+                .map_err(|_| ProtocolError::KeyDerivationFailed)?;
+            let crypto = CryptoHandler::new(&enc_key)?;
+            let encrypted_key = crypto.encrypt(&sender_key.chain_key, &[])?;
+            let mut msg = SenderKeyMessage::new(
+                self.group_id,
+                sender_ed25519_pub,
+                *recip,
+                *ephemeral_pub.as_bytes(),
+                encrypted_key,
+                sender_key.key_id,
+                sender_key.message_number,
+            );
+            msg.sign(signing_seed)?;
+            out.push(msg);
+        }
+        Ok(out)
+    }
+
+    /// Encrypt a group message. Signing is MANDATORY: a signing key must
+    /// have been set via `set_signing_key`, otherwise this fails closed.
+    ///
+    /// If the sender key has reached its message limit (1000) or expired,
+    /// this fails with `ProtocolError::Expired` WITHOUT rotating: the
+    /// caller must call `rotate_sender_key()` and distribute the new key
+    /// via `create_key_distribution()` first. (Silent rotation here
+    /// previously bricked communication: receivers never got the new key.)
     pub fn encrypt(&mut self, plaintext: &[u8]) -> ProtocolResult<GroupMessage> {
         // Validate message size
         if plaintext.len() > MAX_GROUP_MESSAGE_SIZE {
             return Err(ProtocolError::InvalidArgument);
+        }
+
+        // Signing is mandatory — unsigned group messages are rejected by
+        // receivers, so producing one here would be a silent footgun.
+        if self.our_signing_key.is_none() {
+            return Err(ProtocolError::InvalidState);
         }
 
         let sender_key = self
@@ -534,9 +607,9 @@ impl GroupSession {
             .as_mut()
             .ok_or_else(|| ProtocolError::InvalidState)?;
 
-        // Check if key needs rotation
+        // Fail closed when rotation is required; never rotate silently.
         if sender_key.message_number > 1000 || sender_key.is_expired() {
-            sender_key.rotate()?;
+            return Err(ProtocolError::Expired);
         }
 
         let message_key = sender_key.next_message_key()?;
@@ -561,9 +634,13 @@ impl GroupSession {
             timestamp,
             sender_signature: Vec::new(), // filled below after signing
         };
-        // Sign the message if a signing key is available
-        if let Some(ref sk_bytes) = self.our_signing_key {
+        // Sign the message (mandatory; checked above).
+        {
             use ed25519_dalek::{Signer, SigningKey};
+            let sk_bytes = self
+                .our_signing_key
+                .as_ref()
+                .ok_or(ProtocolError::InvalidState)?;
             let sk = SigningKey::from_bytes(sk_bytes);
             let payload = message.signable_bytes();
             let sig = sk.sign(&payload);
@@ -714,6 +791,10 @@ impl GroupSession {
         their_ephemeral_public_key: &PublicKey,
         expected_sender: Option<&[u8; 32]>,
     ) -> ProtocolResult<()> {
+        // Structural + freshness validation (signature length, sizes,
+        // timestamp window). Previously skipped, so expired distribution
+        // messages were accepted.
+        msg.validate()?;
         if !msg.verify_signature(&msg.sender_public_key) {
             return Err(ProtocolError::InvalidSignature);
         }
@@ -734,9 +815,19 @@ impl GroupSession {
             return Err(ProtocolError::InvalidMessage);
         }
 
-        // Derive the chain key: X25519(our static, their ephemeral) -> HKDF ->
+        // Ephemeral-key binding: the DH must use the SIGNED ephemeral key
+        // inside the message. The out-of-band parameter is retained for
+        // API compatibility but must agree with the signed field.
+        if their_ephemeral_public_key.as_bytes() != &msg.ephemeral_public_key {
+            return Err(ProtocolError::InvalidMessage);
+        }
+        crate::crypto::validate_public_key(&msg.ephemeral_public_key)
+            .map_err(|_| ProtocolError::InvalidKey)?;
+
+        // Derive the chain key: X25519(our static, signed ephemeral) -> HKDF ->
         // ChaCha20-Poly1305 decrypt.
-        let shared = our_x25519.diffie_hellman(their_ephemeral_public_key);
+        let signed_ephemeral = PublicKey::from(msg.ephemeral_public_key);
+        let shared = our_x25519.diffie_hellman(&signed_ephemeral);
         let mut enc_key = [0u8; 32];
         Hkdf::<Sha256>::new(None, shared.as_bytes())
             .expand(b"SibnaGroupKeyDistribute_v3", &mut enc_key)
@@ -893,17 +984,83 @@ impl GroupMessage {
         Ok(())
     }
 
-    /// Serialize to bytes
+    /// Serialize to the canonical wire format (must match the Python SDK
+    /// `GroupMessage.to_bytes` byte-for-byte):
+    ///   group_id(32) || sender_key_id(u32 LE) || message_number(u32 LE) ||
+    ///   epoch(u64 LE) || timestamp(u64 LE) || ct_len(u32 LE) || ciphertext ||
+    ///   sig_len(u32 LE) || signature
     pub fn to_bytes(&self) -> ProtocolResult<Vec<u8>> {
-        bincode::serde::encode_to_vec(self, bincode::config::legacy())
-            .map_err(|_| ProtocolError::SerializationError)
+        let mut buf = Vec::with_capacity(
+            32 + 4 + 4 + 8 + 8 + 4 + self.ciphertext.len() + 4 + self.sender_signature.len(),
+        );
+        buf.extend_from_slice(&self.group_id);
+        buf.extend_from_slice(&self.sender_key_id.to_le_bytes());
+        buf.extend_from_slice(&self.message_number.to_le_bytes());
+        buf.extend_from_slice(&self.epoch.to_le_bytes());
+        buf.extend_from_slice(&self.timestamp.to_le_bytes());
+        buf.extend_from_slice(&(self.ciphertext.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&self.ciphertext);
+        buf.extend_from_slice(&(self.sender_signature.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&self.sender_signature);
+        Ok(buf)
     }
 
-    /// Deserialize from bytes
+    /// Deserialize from the canonical wire format (bounds-checked, exact
+    /// consumption — mirrors the Python parser).
     pub fn from_bytes(data: &[u8]) -> ProtocolResult<Self> {
-        bincode::serde::decode_from_slice(data, bincode::config::legacy())
-            .map(|(v, _)| v)
-            .map_err(|_| ProtocolError::DeserializationError)
+        fn need(data: &[u8], offset: usize, n: usize) -> ProtocolResult<()> {
+            if data.len() - offset < n {
+                return Err(ProtocolError::InvalidMessage);
+            }
+            Ok(())
+        }
+        let mut offset = 0usize;
+        need(data, offset, 32)?;
+        let mut group_id = [0u8; 32];
+        group_id.copy_from_slice(&data[offset..offset + 32]);
+        offset += 32;
+        need(data, offset, 4)?;
+        let sender_key_id = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+        offset += 4;
+        need(data, offset, 4)?;
+        let message_number = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+        offset += 4;
+        need(data, offset, 8)?;
+        let epoch = u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
+        offset += 8;
+        need(data, offset, 8)?;
+        let timestamp = u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
+        offset += 8;
+        need(data, offset, 4)?;
+        let ct_len = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        if ct_len > MAX_GROUP_MESSAGE_SIZE + 1024 {
+            return Err(ProtocolError::InvalidMessage);
+        }
+        need(data, offset, ct_len)?;
+        let ciphertext = data[offset..offset + ct_len].to_vec();
+        offset += ct_len;
+        need(data, offset, 4)?;
+        let sig_len = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        if sig_len != 64 {
+            return Err(ProtocolError::InvalidMessage);
+        }
+        need(data, offset, sig_len)?;
+        let sender_signature = data[offset..offset + sig_len].to_vec();
+        offset += sig_len;
+        if offset != data.len() {
+            return Err(ProtocolError::InvalidMessage);
+        }
+        Ok(Self {
+            group_id,
+            sender_key_id,
+            message_number,
+            ciphertext,
+            epoch,
+            timestamp,
+            sender_signature,
+        })
     }
 }
 
@@ -1073,11 +1230,40 @@ mod tests {
         let group_id = [0x42u8; 32];
         let mut session = GroupSession::new(group_id, 100);
         session.initialize_sender_key().unwrap();
+        session.set_signing_key([0x42u8; 32]);
 
         let plaintext = b"Hello Group!";
         let message = session.encrypt(plaintext);
 
         assert!(message.is_ok());
+        assert_eq!(message.unwrap().sender_signature.len(), 64);
+    }
+
+    #[test]
+    fn test_group_encrypt_requires_signing_key() {
+        let group_id = [0x42u8; 32];
+        let mut session = GroupSession::new(group_id, 100);
+        session.initialize_sender_key().unwrap();
+        // No signing key configured: encrypt must fail closed.
+        assert!(session.encrypt(b"unsigned").is_err());
+    }
+
+    #[test]
+    fn test_group_rotation_required_not_silent() {
+        let group_id = [0x42u8; 32];
+        let mut session = GroupSession::new(group_id, 100);
+        session.initialize_sender_key().unwrap();
+        session.set_signing_key([0x42u8; 32]);
+
+        // Beyond the per-key message bound: encrypt must refuse (not
+        // silently rotate, which would strand receivers on the old key).
+        session.our_sender_key.as_mut().unwrap().message_number = 1001;
+        assert!(session.encrypt(b"too far").is_err());
+
+        // Explicit rotation unblocks encryption under the new key_id.
+        session.rotate_sender_key().unwrap();
+        let msg = session.encrypt(b"after rotation").unwrap();
+        assert_eq!(msg.sender_key_id, 2);
     }
 
     #[test]
@@ -1132,7 +1318,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_secs(),
-            sender_signature: vec![],
+            sender_signature: vec![7u8; 64],
         };
 
         let bytes = message.to_bytes().unwrap();

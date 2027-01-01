@@ -24,6 +24,10 @@ path = "cover_traffic_tests.rs"
 name = "storage_anchor_tests"
 path = "storage_anchor_tests.rs"
 
+[[test]]
+name = "group_interop_tests"
+path = "group_interop_tests.rs"
+
 [dev-dependencies]
 sibna-core = { path = "../core", features = ["p2p"] }
 sibna-server = { path = "../server" }

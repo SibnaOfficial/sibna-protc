@@ -200,13 +200,23 @@ class Session:
 
     # ── Serialization ──────────────────────────────────────────────────
 
-    def export_state(self) -> dict[str, Any]:
-        """Export session state for persistence (does NOT include DH private scalar).
+    def export_state(self, *, include_private_dh: bool = False) -> dict[str, Any]:
+        """Export session state for persistence.
 
-        WARNING: this dict contains root/chain/skipped keys — it is a
-        full session-compromise secret. Persist it ONLY inside encrypted
+        By default the DH private scalar is NOT included (historical
+        behavior): a restored session can then only decrypt traffic on
+        the already-established chains and fails closed with a typed
+        rekey error at the next DH rotation (PROTOCOL_SPECIFICATION §3.5).
+
+        With ``include_private_dh=True`` the current ratchet DH private
+        scalar is included so a restored session can continue the Double
+        Ratchet correctly (the same persistence model libsignal uses for
+        SessionRecord ratchet keys). This is a deliberate, explicit
+        opt-in for encrypted stores only: the exported dict is a full
+        session-compromise secret either way (root/chain/skipped keys
+        are always present) and MUST be persisted only inside encrypted
         storage (``SecureStorage``) or an OS keychain, never plaintext
-        (audit F-12).
+        (audit F-12). The scalar is never placed on the wire.
 
         Skipped message keys and the peer identity are included (audit
         F-14): dropping them made out-of-order delivery after a restart
@@ -215,7 +225,7 @@ class Session:
         if self._ratchet is None:
             return {}
         r = self._ratchet
-        return {
+        state: dict[str, Any] = {
             "session_id": self._session_id,
             "peer_id": self._peer_id.hex() if self._peer_id else None,
             "root_key": r.root_key.hex(),
@@ -233,6 +243,9 @@ class Session:
                 [dh_pub.hex(), int(num), mk.hex()] for (dh_pub, num), mk in r.skipped_keys.items()
             ],
         }
+        if include_private_dh and r.dh_local_private is not None:
+            state["dh_local_private"] = r.dh_local_private.hex()
+        return state
 
     @classmethod
     def import_state(
@@ -240,10 +253,12 @@ class Session:
     ) -> "Session":
         """Restore a session from a previously exported state dict.
 
-        The DH private scalar is deliberately NOT restored: it is regenerated
-        on the next ratchet step, matching the Rust core behavior where
-        ``dh_local_serde`` always serializes ``None``. This means exported
-        state never exposes private key material.
+        If the state was exported with ``include_private_dh=True`` (encrypted
+        stores only, see ``export_state``), the DH private scalar is restored
+        and the session continues across DH rotations after a restart.
+        Otherwise the scalar stays absent: same-chain traffic still decrypts,
+        and the next DH rotation fails closed with a typed rekey error
+        (matching the Rust core, where ``dh_local_serde`` serializes ``None``).
         """
         s = cls(config=config)
         try:
@@ -276,11 +291,18 @@ class Session:
                 max_messages=C.MAX_CHAIN_MESSAGES,
             )
 
+        dh_private_hex = state.get("dh_local_private")
+        dh_local_private: Optional[bytes] = None
+        if dh_private_hex:
+            dh_local_private = bytes.fromhex(dh_private_hex)
+            if len(dh_local_private) != C.KEY_LENGTH:
+                raise CryptoError("Invalid dh_local_private length in session state")
+
         ratchet = DoubleRatchet(
             root_key=root_key,
             sending_chain=_chain("sending_chain"),
             receiving_chain=_chain("receiving_chain"),
-            dh_local_private=None,  # Never restore private scalar
+            dh_local_private=dh_local_private,  # only when explicitly exported opt-in
             dh_local_public=(
                 bytes.fromhex(state["dh_local_public"]) if state.get("dh_local_public") else None
             ),

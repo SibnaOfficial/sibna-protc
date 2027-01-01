@@ -155,6 +155,24 @@ from .client import (  # noqa: F401
     SibnaClient,
 )
 
+# ── Unified facade + integration protocols/adapters (Phase 1 / P-A) ──
+from . import protocols as protocols  # noqa: F401
+from .adapters import (  # noqa: F401
+    InMemorySessionStore,
+    LoopbackHub,
+    LoopbackTransport,
+    RelayTransport,
+)
+from .facade import ReceivedMessage, Sibna  # noqa: F401
+from .protocols import (  # noqa: F401
+    BundleDirectory,
+    Clock,
+    IdentityProvider,
+    SessionStore,
+    Transport,
+)
+from .x3dh import prekey_bundle_from_bytes, prekey_bundle_to_bytes  # noqa: F401
+
 __all__ = [
     # Version
     "__version__",
@@ -246,4 +264,18 @@ __all__ = [
     "Identity",
     "SibnaClient",
     "AsyncSibnaClient",
+    # Unified facade + integration surface (Phase 1 / P-A)
+    "Sibna",
+    "ReceivedMessage",
+    "Transport",
+    "BundleDirectory",
+    "SessionStore",
+    "IdentityProvider",
+    "Clock",
+    "RelayTransport",
+    "LoopbackTransport",
+    "LoopbackHub",
+    "InMemorySessionStore",
+    "prekey_bundle_to_bytes",
+    "prekey_bundle_from_bytes",
 ]

@@ -720,5 +720,97 @@ class TestWebSocketFlow:
                 pass
 
 
+class TestAsyncClientParity:
+    """Phase 1 / P-A: AsyncSibnaClient REST parity with SibnaClient.
+
+    Live-server proof that the new async health/upload_prekey/
+    fetch_prekeys/fetch_inbox/send_message methods mirror the sync REST
+    surface (previously async clients could only authenticate + WS).
+    """
+
+    @classmethod
+    def setup_class(cls):
+        cls.server_proc = _start_server()
+        cls.server_url = getattr(_start_server, "server_url")
+
+    @classmethod
+    def teardown_class(cls):
+        _stop_server(cls.server_proc)
+
+    async def test_async_rest_parity_roundtrip(self):
+        from sibna import AsyncSibnaClient
+
+        bob_ed, _ = derive_identity_keys(BOB_SEED)
+        alice_ed, _ = derive_identity_keys(ALICE_SEED)
+
+        alice = AsyncSibnaClient(server=self.server_url)
+        alice.generate_identity(private_key_bytes=alice_ed.private_key)
+        await alice.authenticate()
+
+        health = await alice.health()
+        assert health.get("status") == "ok"
+
+        # Bob uploads his own bundle (server binds uploads to the JWT
+        # subject, audit H2), Alice fetches it via the async path.
+        bob = AsyncSibnaClient(server=self.server_url)
+        bob.generate_identity(private_key_bytes=bob_ed.private_key)
+        await bob.authenticate()
+
+        bob_bundle = _make_bob_prekey_bundle()
+        await bob.upload_prekey(prekey_bundle_to_bytes(bob_bundle).hex())
+        fetched = await alice.fetch_prekeys(bob_ed.public_key.hex())
+        assert len(fetched) >= 1
+
+        # REST send (async send_message) -> async inbox fetch roundtrip.
+        assert await bob.fetch_inbox() == []
+
+        await alice.send_message(
+            recipient_id=bob_ed.public_key.hex(),
+            payload_hex=("ab" * 32),
+        )
+        inbox = await bob.fetch_inbox()
+        assert len(inbox) == 1
+        assert inbox[0]["payload_hex"] == "ab" * 32
+        assert inbox[0]["sender_id"] == alice_ed.public_key.hex()
+
+
+class TestFacadeOverRelay:
+    """Phase 1 / P-A: the unified Sibna facade end-to-end over the live
+    Rust relay (RelayTransport + WebSocket), Python-to-Python."""
+
+    @classmethod
+    def setup_class(cls):
+        cls.server_proc = _start_server()
+        cls.server_url = getattr(_start_server, "server_url")
+
+    @classmethod
+    def teardown_class(cls):
+        _stop_server(cls.server_proc)
+
+    async def test_facade_send_receive_over_live_relay(self):
+        from sibna import RelayTransport, Sibna
+
+        alice = await Sibna.create(
+            seed=ALICE_SEED,
+            transport=RelayTransport(server=self.server_url),
+        )
+        bob = await Sibna.create(
+            seed=BOB_SEED,
+            transport=RelayTransport(server=self.server_url),
+        )
+        try:
+            await alice.send(bob.identity_hex, b"facade over relay")
+            msg = await bob.receive(timeout=10)
+            assert msg.peer_id == alice.identity_hex
+            assert msg.data == b"facade over relay"
+
+            await bob.send(alice.identity_hex, {"reply": True})
+            reply = await alice.receive(timeout=10)
+            assert reply.data == b'{"reply": true}'
+        finally:
+            await alice.close()
+            await bob.close()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=long"])

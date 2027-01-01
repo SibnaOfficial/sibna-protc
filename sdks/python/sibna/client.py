@@ -320,11 +320,15 @@ class SibnaClient:
         return r.status_code
 
     def send_dummy(self, recipient_id: Optional[str] = None) -> int:
-        """Send a cover-traffic dummy envelope via REST.
+        """Send a transport-level dummy envelope via REST.
 
-        Mirrors `AsyncSibnaClient.send_dummy`: empty payload, signed
-        envelope, `is_dummy: true`. If `recipient_id` is None a random
-        32-byte recipient ID is generated.
+        WARNING (Phase 0 audit F3): this dummy has an EMPTY payload and a
+        visible ``is_dummy`` flag, so it is trivially distinguishable from
+        real ratchet traffic. It is NOT indistinguishable cover traffic
+        (PROTOCOL_SPECIFICATION §3.6 describes the Rust session-bound
+        mechanism; Python session-bound cover traffic is Planned).
+        Mirrors `AsyncSibnaClient.send_dummy`. If `recipient_id` is None a
+        random 32-byte recipient ID is generated.
         """
         if not self.identity:
             raise AuthError("No identity loaded — cannot sign envelope")
@@ -454,6 +458,96 @@ class AsyncSibnaClient:
                 data = await r.json()
                 self.jwt_token = data["token"]
                 return self.jwt_token
+
+    # ── REST parity with SibnaClient (Phase 1 / P-A) ─────────────────
+    # The sync client has always exposed health/prekey/inbox/REST-send;
+    # these async counterparts close that parity gap. WebSocket push
+    # (connect/send) remains async-only by design; the sync client
+    # receives via inbox polling (fetch_inbox).
+
+    def _auth_headers(self) -> Dict[str, str]:
+        if not self.jwt_token:
+            raise AuthError("Must authenticate first (no JWT token).")
+        return {"Authorization": f"Bearer {self.jwt_token}"}
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: Optional[Dict[str, Any]] = None,
+        params: Optional[Dict[str, Any]] = None,
+        auth: bool = False,
+    ) -> Any:
+        ssl_ctx = self._make_ssl_context() if self.server.startswith("https://") else None
+        connector = aiohttp.TCPConnector(ssl=ssl_ctx) if ssl_ctx else None
+        headers = self._auth_headers() if auth else None
+        async with aiohttp.ClientSession(connector=connector) as session:
+            async with session.request(
+                method,
+                f"{self.server}{path}",
+                json=payload,
+                params=params,
+                headers=headers,
+            ) as r:
+                if r.status == 429:
+                    raise NetworkError(f"Rate limited on {path}", 429)
+                if r.status == 401:
+                    raise AuthError(f"Unauthorized on {path}", 401)
+                if r.status >= 400:
+                    raise NetworkError(f"{path} failed: HTTP {r.status}", r.status)
+                if r.content_length == 0:
+                    return {}
+                return await r.json()
+
+    async def health(self) -> Dict[str, Any]:
+        return cast(Dict[str, Any], await self._request("GET", "/health"))
+
+    async def upload_prekey(self, bundle_hex: str, is_last_resort: bool = False) -> None:
+        await self._request(
+            "POST",
+            "/v1/prekeys/upload",
+            payload={"bundle_hex": bundle_hex, "is_last_resort": is_last_resort},
+            auth=True,
+        )
+
+    async def fetch_prekeys(self, root_id_hex: str) -> List[str]:
+        from urllib.parse import quote
+
+        data = await self._request("GET", f"/v1/prekeys/{quote(root_id_hex, safe='')}", auth=True)
+        return cast(List[str], data["bundles_hex"])
+
+    async def fetch_inbox(self) -> List[Dict[str, Any]]:
+        if not self.identity or not self.jwt_token:
+            raise AuthError("Must authenticate before fetching inbox.")
+        data = await self._request(
+            "GET",
+            "/v1/messages/inbox",
+            params={"identity_key_hex": self.identity.public_key_hex},
+            auth=True,
+        )
+        return [msg for msg in data.get("messages", []) if verify_signed_envelope(msg)]
+
+    async def send_message(
+        self,
+        recipient_id: str,
+        payload_hex: str,
+        sign: bool = True,
+        compress: bool = False,
+    ) -> None:
+        """REST-path counterpart of the sync ``send_message`` (parity).
+
+        The WebSocket ``send`` remains the primary async path; this exists
+        so async callers have the same REST surface as ``SibnaClient``.
+        """
+        if not sign:
+            raise AuthError("Unsigned envelope sending is disabled (fail-closed)")
+        if not self.identity:
+            raise AuthError("No identity loaded — cannot sign envelope")
+        envelope = make_signed_envelope(
+            self.identity, recipient_id, payload_hex, compressed=compress
+        )
+        await self._request("POST", "/v1/messages/send", payload=envelope, auth=True)
 
     async def connect(self, on_message: Optional[Callable[..., Any]] = None) -> None:
         """Connect to the WebSocket relay.
@@ -634,10 +728,13 @@ class AsyncSibnaClient:
         await self._ws.send_bytes(json.dumps(ws_msg).encode())
 
     async def send_dummy(self, recipient_id: Optional[str] = None) -> None:
-        """Send a cover traffic dummy envelope.
+        """Send a transport-level dummy envelope.
 
+        WARNING (Phase 0 audit F3): empty payload + visible ``is_dummy``
+        flag — trivially distinguishable from real ratchet traffic; NOT
+        indistinguishable cover traffic. Session-bound cover traffic for
+        Python is Planned (see PROTOCOL_SPECIFICATION §3.6).
         If `recipient_id` is None, a random 32-byte recipient ID is generated.
-        The dummy envelope has an empty payload and `is_dummy: true`.
         """
         if not self._ws:
             raise NetworkError("Not connected. Call connect() first.")
@@ -662,7 +759,10 @@ class AsyncSibnaClient:
         max_delay_sec: float = 30.0,
         recipient_id: Optional[str] = None,
     ) -> asyncio.Task[None]:
-        """Start a background task that sends cover traffic at random intervals.
+        """Start a background task sending transport-level dummies (`send_dummy`).
+
+        NOTE (F3): these dummies are distinguishable empty-payload envelopes,
+        not session-bound cover traffic — see `send_dummy`.
 
         Args:
             min_delay_sec: Minimum delay between dummy messages (seconds)

@@ -32,12 +32,13 @@ the normative behavior is in `PROTOCOL_SPECIFICATION.md`.
 ## Verified-green commands (run from repo root)
 
 ```bash
-cargo test -p sibna-core --lib                                # 156 passed
-cargo test --workspace --lib                                  # 163 passed
+cargo test -p sibna-core --lib                                # 175 passed
+cargo test --workspace --lib                                  # 175 passed (core lib)
+cargo test -p sibna-core --test ports_tests                   # 5 passed (Phase 1 P-A traits)
 cargo test -p sibna-server --test aggressive_tests            # 7 passed
 cargo clippy -p sibna-core -p sibna-server --all-targets      # clean
 cargo build -p sibna-server                                   # produces target/debug/sibna-server.exe (needed by Python integration tests)
-python -m pytest sdks/python/tests -q -p no:cacheprovider     # 81 passed (incl. live-server integration + PQ interop)
+python -m pytest sdks/python/tests -q -p no:cacheprovider     # 109 tests: 108 passed, 1 skipped (incl. live-server integration, facade P-A, PQ, async parity)
 python scripts/version_check.py                               # pass
 ```
 

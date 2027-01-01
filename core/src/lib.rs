@@ -77,6 +77,7 @@ pub mod storage;
 #[cfg(feature = "p2p")]
 pub mod transport;
 pub mod validation;
+pub mod wire_v4;
 
 // P2P transport (optional, requires feature = "p2p")
 #[cfg(feature = "p2p")]

@@ -36,7 +36,12 @@ fn mock_jwt(id_hex: &str) -> String {
         exp: now + 3600,
         device: "test_device".to_string(),
     };
-    encode(&Header::default(), &claims, &EncodingKey::from_secret(SECRET.as_bytes())).unwrap()
+    encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(SECRET.as_bytes()),
+    )
+    .unwrap()
 }
 
 static SPAWN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -195,6 +200,7 @@ async fn v4_end_to_end_mailbox_flow_and_server_view() {
         kem_ct_hex: None,
         sealed_sender: SealedSenderJson::from(&sealed),
         rate_token: t0.clone(),
+        profile: 0,
         ts: 0,
         compressed: false,
     };
@@ -234,8 +240,14 @@ async fn v4_end_to_end_mailbox_flow_and_server_view() {
     assert_eq!(resp.status(), 200);
     let body_text = resp.text().await.unwrap();
     // Server-view (API level): neither identity appears in data-plane output.
-    assert!(!body_text.contains(&bob_hex), "recipient identity leaked in v4 inbox payload");
-    assert!(!body_text.contains(&alice_hex), "sender identity leaked in v4 inbox payload");
+    assert!(
+        !body_text.contains(&bob_hex),
+        "recipient identity leaked in v4 inbox payload"
+    );
+    assert!(
+        !body_text.contains(&alice_hex),
+        "sender identity leaked in v4 inbox payload"
+    );
     let body: serde_json::Value = serde_json::from_str(&body_text).unwrap();
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 1);

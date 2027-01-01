@@ -39,6 +39,7 @@ use axum::{
 };
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sibna_core::rate_limit::RateLimiter;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -48,7 +49,6 @@ use tower_http::{
     limit::RequestBodyLimitLayer,
     trace::TraceLayer,
 };
-use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 // Shared application state
@@ -266,7 +266,10 @@ pub async fn run_server(
         .route("/v1/storage/device-link", post(storage_device_link_handler))
         // Wire v4 control plane (JWT): mailbox registration, blind rate
         // token issuance, v4 bundle upload. See WIRE_V4_SPECIFICATION.md §11.
-        .route("/v4/mailboxes/register", post(register_mailboxes_v4_handler))
+        .route(
+            "/v4/mailboxes/register",
+            post(register_mailboxes_v4_handler),
+        )
         .route("/v4/tokens/issue", post(issue_rate_tokens_v4_handler))
         .route("/v4/prekeys/upload", post(upload_prekey_v4_handler))
         .layer(middleware::from_fn_with_state(state.clone(), ip_rate_limit));
@@ -1177,7 +1180,11 @@ async fn issue_rate_tokens_v4_handler(
         })
         .unwrap_or(0);
     if current + payload.commitments.len() as u64 > RATE_TOKEN_QUOTA_PER_EPOCH {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate token quota exceeded for epoch").into_response();
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate token quota exceeded for epoch",
+        )
+            .into_response();
     }
     for c in &payload.commitments {
         let key = format!("rate:{c}");
@@ -1271,7 +1278,13 @@ async fn fetch_prekey_v4_handler(
     }
     let prefix = format!("v4prekey:{root_id}:");
     let now = v4_now_unix().max(0) as u64;
-    if let Some((key, bundle_bytes)) = state.db.tree_prekeys.scan_prefix(prefix.as_bytes()).into_iter().next() {
+    if let Some((key, bundle_bytes)) = state
+        .db
+        .tree_prekeys
+        .scan_prefix(prefix.as_bytes())
+        .into_iter()
+        .next()
+    {
         // Claim (delete) exactly one bundle per fetch, as in v3.
         let _ = state.db.tree_prekeys.remove(key.as_slice());
         if let Ok(bundle) = sibna_core::wire_v4::BundleV4::from_bytes(&bundle_bytes) {
@@ -1304,7 +1317,10 @@ async fn send_message_v4_handler(
     };
     let token_arr: [u8; 32] = token_bytes.clone().try_into().unwrap_or([0u8; 32]);
     let token_id = sibna_core::wire_v4::mailbox_token_id(&token_arr);
-    if hex::decode(&envelope.message_id).map(|b| b.len() != 16).unwrap_or(true) {
+    if hex::decode(&envelope.message_id)
+        .map(|b| b.len() != 16)
+        .unwrap_or(true)
+    {
         return (StatusCode::BAD_REQUEST, "invalid message_id").into_response();
     }
     if hex::decode(&envelope.payload_hex).is_err() {
@@ -1330,7 +1346,11 @@ async fn send_message_v4_handler(
     // Mailbox must be registered (hash lookup; raw token never stored).
     let now = v4_now_unix();
     let current_epoch = (now / 86_400) as u64;
-    match state.db.tree_queue.get(format!("v4mb:{token_id}").as_bytes()) {
+    match state
+        .db
+        .tree_queue
+        .get(format!("v4mb:{token_id}").as_bytes())
+    {
         Ok(Some(valid_to)) if valid_to.len() == 8 => {
             let valid_to_epoch = u64::from_le_bytes(valid_to.try_into().unwrap_or([0u8; 8]));
             if current_epoch > valid_to_epoch {
@@ -1355,7 +1375,12 @@ async fn send_message_v4_handler(
         Ok(v) => v,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    if state.db.tree_queue.insert(queue_key.as_bytes(), &stored).is_err() {
+    if state
+        .db
+        .tree_queue
+        .insert(queue_key.as_bytes(), &stored)
+        .is_err()
+    {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     let _ = state
@@ -1363,7 +1388,11 @@ async fn send_message_v4_handler(
         .tree_dedup
         .insert(dedup_key.as_bytes(), &now.to_le_bytes());
     info!("v4 message queued for mailbox {}", &token_id[..8]);
-    (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "queued" }))).into_response()
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "status": "queued" })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]

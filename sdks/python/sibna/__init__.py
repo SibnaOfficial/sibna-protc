@@ -160,8 +160,20 @@ from . import protocols as protocols  # noqa: F401
 from .adapters import (  # noqa: F401
     InMemorySessionStore,
     LoopbackHub,
+    LoopbackHubV4,
     LoopbackTransport,
+    LoopbackTransportV4,
     RelayTransport,
+    RelayTransportV4,
+)
+from .wire_v4 import (  # noqa: F401
+    BundleV4,
+    SealedSenderBox,
+    SealedSenderPlaintext,
+    mailbox_token,
+    mailbox_token_id,
+    open_sender,
+    seal_sender,
 )
 from .facade import ReceivedMessage, Sibna  # noqa: F401
 from .protocols import (  # noqa: F401
@@ -276,6 +288,16 @@ __all__ = [
     "LoopbackTransport",
     "LoopbackHub",
     "InMemorySessionStore",
+    "RelayTransportV4",
+    "LoopbackTransportV4",
+    "LoopbackHubV4",
+    "BundleV4",
+    "SealedSenderBox",
+    "SealedSenderPlaintext",
+    "mailbox_token",
+    "mailbox_token_id",
+    "seal_sender",
+    "open_sender",
     "prekey_bundle_to_bytes",
     "prekey_bundle_from_bytes",
 ]

@@ -478,17 +478,21 @@ class AsyncSibnaClient:
         payload: Optional[Dict[str, Any]] = None,
         params: Optional[Dict[str, Any]] = None,
         auth: bool = False,
+        extra_headers: Optional[Dict[str, str]] = None,
     ) -> Any:
         ssl_ctx = self._make_ssl_context() if self.server.startswith("https://") else None
         connector = aiohttp.TCPConnector(ssl=ssl_ctx) if ssl_ctx else None
-        headers = self._auth_headers() if auth else None
+        headers: Dict[str, str] = self._auth_headers() if auth else {}
+        if extra_headers:
+            headers.update(extra_headers)
+        request_headers: Optional[Dict[str, str]] = headers or None
         async with aiohttp.ClientSession(connector=connector) as session:
             async with session.request(
                 method,
                 f"{self.server}{path}",
                 json=payload,
                 params=params,
-                headers=headers,
+                headers=request_headers,
             ) as r:
                 if r.status == 429:
                     raise NetworkError(f"Rate limited on {path}", 429)

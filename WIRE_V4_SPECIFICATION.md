@@ -183,6 +183,7 @@ identical bound to today's skipped-message-key limit.
   "kem_ct_hex": "<hex>",                 // OPTIONAL first-message PQ ciphertext (§4)
   "sealed_sender": {"eph_pub":"<64hex>","nonce":"<24hex>","ct":"<hex>"},
   "rate_token": "<64 hex>",              // §9 single-use blind token value
+  "profile": 0,                          // negotiated feature mask (§2); responder binds it into transcript/AD
   "ts": 0, "compressed": false
 }
 ```

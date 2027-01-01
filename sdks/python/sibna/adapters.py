@@ -181,9 +181,187 @@ class RelayTransport:
         return bytes.fromhex(bundles[0])
 
 
+class LoopbackHubV4:
+    """Routing fabric for ``LoopbackTransportV4`` (mailbox-token addressed)."""
+
+    def __init__(self) -> None:
+        self._queues_by_token: Dict[str, "asyncio.Queue[bytes]"] = {}
+        self._bundles: Dict[str, bytes] = {}
+
+    def bind_token(self, token_hex: str, queue: "asyncio.Queue[bytes]") -> None:
+        self._queues_by_token[token_hex.lower()] = queue
+
+    def deliver(self, token_hex: str, frame: bytes) -> None:
+        q = self._queues_by_token.get(token_hex.lower())
+        if q is None:
+            q = asyncio.Queue()
+            self._queues_by_token[token_hex.lower()] = q
+        q.put_nowait(frame)
+
+    def publish_bundle(self, identity_hex: str, bundle: bytes) -> None:
+        self._bundles[identity_hex.lower()] = bytes(bundle)
+
+    def fetch_bundle(self, identity_hex: str) -> Optional[bytes]:
+        return self._bundles.get(identity_hex.lower())
+
+
+class LoopbackTransportV4:
+    """In-process Wire v4 Transport + BundleDirectory (tests/embedding).
+
+    Rate tokens are accepted without verification (loopback trust domain);
+    mailbox routing is by the envelope's raw ``mailbox_token`` field.
+    """
+
+    def __init__(self, hub: LoopbackHubV4, identity_hex: str) -> None:
+        self._hub = hub
+        self.identity_hex = identity_hex.lower()
+        self._queue: "asyncio.Queue[bytes]" = asyncio.Queue()
+        self._closed = False
+
+    async def connect(self) -> None:
+        self._closed = False
+
+    async def register_mailbox_tokens(self, token_hexes: list[str]) -> None:
+        for token_hex in token_hexes:
+            self._hub.bind_token(token_hex, self._queue)
+
+    async def register_mailboxes(self, token_hashes: list[str], epoch: int) -> None:
+        return None  # loopback: registration is a no-op (hub-local trust)
+
+    async def issue_rate_tokens(self, commitments: list[str]) -> None:
+        return None  # loopback: tokens are not verified
+
+    async def send_frame(self, frame: bytes) -> None:
+        if self._closed:
+            raise NetworkError("LoopbackTransportV4 is closed")
+        envelope = json.loads(frame.decode("utf-8"))
+        self._hub.deliver(envelope["mailbox_token"], frame)
+
+    async def recv_frame(self) -> bytes:
+        if self._closed:
+            raise NetworkError("LoopbackTransportV4 is closed")
+        return await self._queue.get()
+
+    async def close(self) -> None:
+        self._closed = True
+
+    async def upload_bundle(self, bundle: bytes) -> None:
+        self._hub.publish_bundle(self.identity_hex, bundle)
+
+    async def fetch_bundle(self, user_id_hex: str) -> Optional[bytes]:
+        return self._hub.fetch_bundle(user_id_hex)
+
+    async def fetch_bundle_with_token(
+        self, user_id_hex: str, rate_token_hex: str
+    ) -> Optional[bytes]:
+        return self._hub.fetch_bundle(user_id_hex)
+
+
+class RelayTransportV4:
+    """Wire v4 relay adapter: JWT only on the control plane (issue/register/
+    upload via ``AsyncSibnaClient``); data plane (send/fetch/poll) uses
+    blind rate tokens / mailbox capability tokens and NO JWT
+    (WIRE_V4_SPECIFICATION.md §11). Receiving is polling-based in v4.0
+    (live WS push is a later profile revision)."""
+
+    def __init__(self, server: str, pinned_cert: Optional[str] = None) -> None:
+        self.client = AsyncSibnaClient(server=server, pinned_cert=pinned_cert)
+        self._tokens: list[str] = []
+        self._buffer: list[dict[str, Any]] = []
+        self._closed = False
+
+    def bind_identity(self, ed25519_private_key: bytes) -> None:
+        self.client.generate_identity(private_key_bytes=ed25519_private_key)
+
+    async def authenticate(self) -> str:
+        return await self.client.authenticate()
+
+    async def connect(self) -> None:
+        self._closed = False
+
+    async def register_mailboxes(self, token_hashes: list[str], epoch: int) -> None:
+        await self.client._request(
+            "POST",
+            "/v4/mailboxes/register",
+            payload={"token_hashes": token_hashes, "epoch": epoch},
+            auth=True,
+        )
+
+    async def register_mailbox_tokens(self, token_hexes: list[str]) -> None:
+        self._tokens = list(token_hexes)
+
+    async def issue_rate_tokens(self, commitments: list[str]) -> None:
+        await self.client._request(
+            "POST",
+            "/v4/tokens/issue",
+            payload={"commitments": commitments},
+            auth=True,
+        )
+
+    async def upload_bundle(self, bundle: bytes) -> None:
+        await self.client._request(
+            "POST",
+            "/v4/prekeys/upload",
+            payload={"bundle_hex": bundle.hex()},
+            auth=True,
+        )
+
+    async def fetch_bundle_with_token(
+        self, user_id_hex: str, rate_token_hex: str
+    ) -> Optional[bytes]:
+        data = await self.client._request(
+            "GET",
+            f"/v4/prekeys/{user_id_hex}",
+            auth=False,
+            extra_headers={"x-sibna-rate-token": rate_token_hex},
+        )
+        bundles = data.get("bundles_hex") or []
+        return bytes.fromhex(bundles[0]) if bundles else None
+
+    async def fetch_bundle(self, user_id_hex: str) -> Optional[bytes]:
+        # v4 directory fetch always requires a rate token; the facade
+        # supplies one via fetch_bundle_with_token. This fallback exists
+        # for protocol-shape compatibility and fails closed without one.
+        raise NetworkError("v4 bundle fetch requires a blind rate token")
+
+    async def send_frame(self, frame: bytes) -> None:
+        envelope = json.loads(frame.decode("utf-8"))
+        try:
+            await self.client._request("POST", "/v4/messages/send", payload=envelope, auth=False)
+        except NetworkError as exc:
+            if exc.status_code == 409:
+                return  # dedup hit: already delivered (idempotent retry)
+            raise
+
+    async def recv_frame(self) -> bytes:
+        while not self._closed:
+            if self._buffer:
+                return json.dumps(self._buffer.pop(0)).encode("utf-8")
+            for token in self._tokens:
+                data = await self.client._request(
+                    "GET",
+                    "/v4/mailbox/inbox",
+                    params={"token": token},
+                    auth=False,
+                )
+                messages = data.get("messages") or []
+                self._buffer.extend(messages)
+                if self._buffer:
+                    break
+            if not self._buffer:
+                await asyncio.sleep(0.25)
+        raise NetworkError("RelayTransportV4 is closed")
+
+    async def close(self) -> None:
+        self._closed = True
+
+
 __all__ = [
     "InMemorySessionStore",
     "LoopbackHub",
     "LoopbackTransport",
     "RelayTransport",
+    "LoopbackHubV4",
+    "LoopbackTransportV4",
+    "RelayTransportV4",
 ]

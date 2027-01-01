@@ -812,5 +812,48 @@ class TestFacadeOverRelay:
             await bob.close()
 
 
+class TestFacadeV4OverRelay:
+    """Wire v4 E2E over the live Rust relay: two Python facades with
+    RelayTransportV4 (control-plane JWT only for registration/issuance;
+    data plane carries no JWT, sealed sender hides both identities)."""
+
+    @classmethod
+    def setup_class(cls):
+        cls.server_proc = _start_server()
+        cls.server_url = getattr(_start_server, "server_url")
+
+    @classmethod
+    def teardown_class(cls):
+        _stop_server(cls.server_proc)
+
+    async def test_v4_pq_send_receive_over_live_relay(self):
+        from sibna import RelayTransportV4, Sibna
+
+        alice = await Sibna.create(
+            seed=ALICE_SEED,
+            transport=RelayTransportV4(server=self.server_url),
+            wire=4,
+            use_pq=True,
+        )
+        bob = await Sibna.create(
+            seed=BOB_SEED,
+            transport=RelayTransportV4(server=self.server_url),
+            wire=4,
+            use_pq=True,
+        )
+        try:
+            await alice.send(bob.identity_hex, b"v4 over live relay")
+            msg = await bob.receive(timeout=15)
+            assert msg.peer_id == alice.identity_hex
+            assert msg.data == b"v4 over live relay"
+
+            await bob.send(alice.identity_hex, {"via": "mailbox"})
+            reply = await alice.receive(timeout=15)
+            assert reply.data == b'{"via": "mailbox"}'
+        finally:
+            await alice.close()
+            await bob.close()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=long"])

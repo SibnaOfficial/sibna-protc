@@ -1,54 +1,32 @@
 """
-Sibna Protocol v3.0.2 — Unified developer facade (Phase 1, P-A review).
+Sibna Protocol — Unified developer facade (Phase 1 / P-A, Wire v4 in P-B).
 
-``Sibna`` integrates what the low-level pieces expose separately today
-(identity derivation, prekey publication, X3DH session establishment,
-signed envelopes, relay/loopback transport, session persistence) behind
-one async API::
+``Sibna`` integrates identity, prekeys, X3DH sessions, envelopes,
+transport, and session persistence behind one async API::
 
-    alice = await Sibna.create(seed=b"...", transport=loopback_a)
+    alice = await Sibna.create(seed=b"...", transport=loopback_a)          # wire v3
+    bob = await Sibna.create(seed=b"...", transport=relay_v4_b, wire=4)      # wire v4
     await alice.send(bob_hex, b"hello")          # or {"k": "v"}
     msg = await bob.receive(timeout=5)           # ReceivedMessage(peer_id, data)
     await alice.close()
 
-Capability support on the existing v3 wire format (verified in the P-A
-final review; the ratchet/envelope wire formats are unchanged):
+v3 support matrix (verified in the P-A final review; ratchet/envelope
+wire formats unchanged): deterministic SPK + OPK pool from ``seed``
+(responder tries pool candidates), PQ facade-to-facade via framing,
+scalar-free exports by default. v3 facade limitations: no padding/cover,
+OPK reuse after pool exhaustion (see PHASE_A_REVIEW.md §2).
 
-- **OPK**: supported. ``create`` deterministically derives a signed
-  prekey and a pool of one-time prekeys from ``seed`` (domain-separated
-  SHA-256) and publishes one bundle per pool entry. The responder tries
-  pool candidates until the first message decrypts. Caveat: the pool is
-  deterministic, so after exhaustion a re-``create`` republishes the same
-  OPKs (reuse weakens one-time semantics) — pool replenishment policy is
-  a Wire v4 concern; low-level ``Session`` users manage OPKs manually.
-- **PQ**: supported facade-to-facade with ``use_pq=True`` on BOTH peers.
-  The initiator encapsulates ML-KEM-768 to the bundle's PQ key; the
-  1088-byte ciphertext is carried in a facade framing prefix inside the
-  first message's payload (``SIBNAFAC1`` magic — framing only, the
-  ratchet ciphertext format is untouched). If a peer's bundle has no PQ
-  key, or the first message carries no PQ ciphertext while ``use_pq``
-  is set, establishment fails closed (downgrade-resistant at this layer).
-  PQ is NOT interoperable with non-facade/raw-Session peers. The relay
-  can observe payload size (hence that PQ was used) — metadata, not content.
-- **Prekey management**: SPK/OPKs are deterministic from ``seed``, so
-  restarting ``create`` with the same seed restores the same bundle keys
-  (in-flight first messages to the published SPK stay decryptable).
-- **Padding/cover traffic**: still NOT in the facade send path (Phase 0
-  F3): no traffic-analysis resistance claim in v3.
+Wire v4 mode (``wire=4``, WIRE_V4_SPECIFICATION.md): mailbox capability
+tokens + sealed sender (relay learns neither identity on the data plane),
+mandatory encrypted headers, PQ negotiation with downgrade prevention
+(``use_pq`` controls the published policy), padding buckets, optional
+cover traffic, fragmentation, and receipts. Control-plane registration
+(mailbox batches, blind rate-token issuance) is performed at ``create``;
+data-plane sends carry no JWT.
 
-Peer pinning is trust-on-first-use: the bundle fetched for ``peer_id``
-must carry that exact Ed25519 identity (enforced), but out-of-band
-safety-number verification (``sibna.SafetyNumber``) remains the
-application's responsibility before trusting a peer long-term.
-
-Session persistence & secret gating (Phase 0 §3.5 / P-A review point 3):
-session state is written through to the ``SessionStore`` after every
-operation. The ratchet DH private scalar (and the ML-KEM secret key) are
-persisted ONLY when the store declares ``is_encrypted = True`` (or is
-the bundled RAM-only in-memory store, which never touches disk).
-Otherwise exports exclude private scalars and restored sessions fail
-closed at the next DH rotation, exactly as the low-level API does by
-default. Production stores MUST encrypt at rest.
+Secret-storage gating (both wires): ratchet DH scalars and ML-KEM secrets
+are persisted ONLY via stores declaring ``is_encrypted=True`` or the
+RAM-only in-memory store (see ``_secrets_allowed``).
 """
 
 from __future__ import annotations
@@ -56,6 +34,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import struct
+import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -70,8 +50,30 @@ from .crypto import (
 )
 from .envelope import make_signed_envelope, verify_signed_envelope
 from .errors import CryptoError, SibnaError, ValidationError
+from .padding import PaddingMode, pad_message, unpad_message
 from .protocols import BundleDirectory, SessionStore, Transport
-from .session import Session
+from .session import Session, SessionConfig
+from .wire_v4 import (
+    FEATURE_COVER,
+    FEATURE_ENC_HEADER,
+    FEATURE_PADDING,
+    FEATURE_PQ,
+    FEATURE_SEALED_SENDER,
+    BundleV4,
+    SealedSenderPlaintext,
+    current_mailbox_epoch,
+    mailbox_token,
+    mailbox_token_id,
+    new_rate_token,
+    open_sender,
+    pad_to_bucket,
+    rate_commitment,
+    seal_sender,
+    unpad_bucket,
+    v4_associated_data,
+    x3dh_initiator_v4,
+    x3dh_responder_v4,
+)
 from .x3dh import (
     PreKeyBundle,
     generate_peer_bundle,
@@ -80,21 +82,21 @@ from .x3dh import (
     x3dh_initiator,
 )
 
-# Associated data for facade sessions: empty, matching the Rust
-# SecureContext default and raw Session defaults (interop-safe).
 _FACADE_AD = b""
-
-# Facade PQ framing prefix inside the first message payload:
-# MAGIC(10) || pq_ct_len(u16 BE) || pq_ct || ratchet_ciphertext
-_PQ_MAGIC = b"SIBNAFAC1\x00"
-
-# Reserved SessionStore key holding this client's ML-KEM keypair (JSON hex).
+_PQ_MAGIC = b"SIBNAFAC1\x00"  # v3 facade PQ framing (inside payload)
 _PQ_STORE_KEY = "self:pq_keypair"
-
+_MAILBOX_SECRET_KEY = "self:mailbox_secret"
+_RATE_STOCK_KEY = "self:rate_tokens"
 _SPK_DOMAIN = b"SibnaFacadeSPK_v1\x00"
 _OPK_DOMAIN = b"SibnaFacadeOPK_v1\x00"
-
+_SEALED_DOMAIN = b"SibnaFacadeSealedV4\x00"
+_MAILBOX_DOMAIN = b"SibnaFacadeMailboxV4\x00"
 _DEFAULT_OPK_POOL = 10
+
+# Wire v4 inner framings (inside the encrypted plaintext, before padding)
+_MSG_MAGIC = b"SIBMSG1\x00"
+_RECEIPT_MAGIC = b"SIBRECEIPT1\x00"
+_FRAG_MAGIC = b"SIBFRAG1\x00"
 
 
 @dataclass(frozen=True)
@@ -152,7 +154,7 @@ def _unwrap_pq(payload: bytes) -> tuple[Optional[bytes], bytes]:
 
 
 class Sibna:
-    """Unified async Sibna client (see module docstring for the v3 support matrix)."""
+    """Unified async Sibna client (see module docstring for the support matrix)."""
 
     def __init__(
         self,
@@ -166,7 +168,13 @@ class Sibna:
         seed: Optional[bytes] = None,
         use_pq: bool = False,
         opk_pool_size: int = _DEFAULT_OPK_POOL,
+        wire: int = 3,
+        padding: bool = True,
+        cover: bool = False,
+        fragment_threshold: int = 32 * 1024,
     ) -> None:
+        if wire not in (3, 4):
+            raise ValidationError(f"unsupported wire version for facade: {wire}")
         self._ed = ed
         self._x = x25519
         self._identity = Identity(ed.private_key)
@@ -175,6 +183,10 @@ class Sibna:
         self._store: SessionStore = store if store is not None else InMemorySessionStore()
         self._seed = seed
         self._use_pq = use_pq
+        self._wire = wire
+        self._padding = padding
+        self._cover = cover
+        self._fragment_threshold = fragment_threshold
         if signed_prekey is not None:
             self._spk = signed_prekey
         elif seed is not None:
@@ -193,13 +205,24 @@ class Sibna:
         self._sessions: dict[str, Session] = {}
         self._closed = False
         self._own_bundle: Optional[PreKeyBundle] = None
+        # wire v4 state
+        self._mailbox_secret: Optional[bytes] = None
+        self._sealed_priv: Optional[X25519KeyPair] = None
+        self._rate_stock: list[str] = []  # raw token hex values (bearer secrets)
+        self._peer_info: dict[str, dict[str, Any]] = {}
+        self._profiles: dict[str, int] = {}
+        self._fragments: dict[tuple[str, bytes], dict[str, Any]] = {}
+        self._receipts: list[tuple[str, bytes]] = []
+        self._cover_task: Optional[asyncio.Task[Any]] = None
+        self._known_peers: set[str] = set()
+        self._v4_features: int = 0
 
     # ── Secret-storage gating ───────────────────────────────────────
 
     def _secrets_allowed(self) -> bool:
-        """Private scalars (DH ratchet, ML-KEM secret) may be persisted
-        only through stores that declare encryption at rest, or the
-        RAM-only in-memory store (never touches disk)."""
+        """Private scalars (DH ratchet, ML-KEM secret, rate-token stockpile)
+        may be persisted only through stores declaring encryption at rest,
+        or the RAM-only in-memory store (never touches disk)."""
         if isinstance(self._store, InMemorySessionStore):
             return True
         return bool(getattr(self._store, "is_encrypted", False))
@@ -216,10 +239,14 @@ class Sibna:
         directory: Optional[BundleDirectory] = None,
         use_pq: bool = False,
         opk_pool_size: int = _DEFAULT_OPK_POOL,
+        wire: int = 3,
+        padding: bool = True,
+        cover: bool = False,
+        fragment_threshold: int = 32 * 1024,
     ) -> "Sibna":
         """Create a client: derive identity, authenticate (if the transport
-        supports it), connect, ensure PQ keys (if requested), and publish
-        the signed-prekey bundle set (SPK + OPK pool)."""
+        supports it), connect, ensure PQ keys (if requested), register
+        mailbox/rate-token state (wire 4), and publish prekey bundles."""
         if seed is None:
             seed = random_bytes(32)
         ed, x = derive_identity_keys(seed)
@@ -232,6 +259,10 @@ class Sibna:
             seed=seed,
             use_pq=use_pq,
             opk_pool_size=opk_pool_size,
+            wire=wire,
+            padding=padding,
+            cover=cover,
+            fragment_threshold=fragment_threshold,
         )
 
         if use_pq:
@@ -263,28 +294,108 @@ class Sibna:
             await authenticate()
         await transport.connect()
 
-        pq_keypair: Optional[tuple[bytes, bytes]] = None
-        if use_pq:
-            assert client._pq_public is not None and client._pq_secret is not None
-            pq_keypair = (client._pq_public, client._pq_secret)
-        upload = getattr(client._directory, "upload_bundle", None)
-        published: list[PreKeyBundle] = []
-        opk_candidates: list[Optional[X25519KeyPair]] = list(client._opks) or [None]
-        for opk in opk_candidates:
-            bundle = generate_peer_bundle(
-                identity_ed=ed,
-                identity_x25519=x,
-                signed_prekey=client._spk,
-                onetime_prekey=opk,
-                device_id_bytes=bytes(16),
-                root_identity_key=ed.public_key,
-                pq_keypair=pq_keypair,
-            )
-            published.append(bundle)
-            if callable(upload):
-                await upload(prekey_bundle_to_bytes(bundle))
-        client._own_bundle = published[0] if published else None
+        if wire == 4:
+            await client._setup_wire4(seed)
+        else:
+            pq_keypair = None
+            if use_pq:
+                assert client._pq_public is not None and client._pq_secret is not None
+                pq_keypair = (client._pq_public, client._pq_secret)
+            upload = getattr(client._directory, "upload_bundle", None)
+            published: list[PreKeyBundle] = []
+            opk_candidates: list[Optional[X25519KeyPair]] = list(client._opks) or [None]
+            for opk in opk_candidates:
+                bundle = generate_peer_bundle(
+                    identity_ed=ed,
+                    identity_x25519=x,
+                    signed_prekey=client._spk,
+                    onetime_prekey=opk,
+                    device_id_bytes=bytes(16),
+                    root_identity_key=ed.public_key,
+                    pq_keypair=pq_keypair,
+                )
+                published.append(bundle)
+                if callable(upload):
+                    await upload(prekey_bundle_to_bytes(bundle))
+            client._own_bundle = published[0] if published else None
+
+        if cover and wire == 4:
+            client._cover_task = asyncio.create_task(client._cover_loop())
         return client
+
+    async def _setup_wire4(self, seed: bytes) -> None:
+        """Wire v4 control-plane setup: deterministic mailbox secret +
+        sealed key, token batch registration, blind rate-token issuance,
+        BundleV4 publication."""
+        self._mailbox_secret = hashlib.sha256(_MAILBOX_DOMAIN + seed).digest()
+        self._sealed_priv = _derive_keypair(_SEALED_DOMAIN, seed)
+        epoch = current_mailbox_epoch()
+        tokens = [mailbox_token(self._mailbox_secret, epoch, i) for i in range(16)]
+        token_hexes = [t.hex() for t in tokens]
+
+        register = getattr(self._transport, "register_mailboxes", None)
+        if callable(register):
+            await register([mailbox_token_id(t) for t in tokens], epoch)
+        subscribe = getattr(self._transport, "register_mailbox_tokens", None)
+        if callable(subscribe):
+            await subscribe(token_hexes)
+
+        # Rate-token stockpile (bearer secrets; persisted only if allowed).
+        if self._secrets_allowed():
+            stored = self._store.load(_RATE_STOCK_KEY)
+            if stored is not None:
+                self._rate_stock = list(json.loads(stored.decode("utf-8")))
+        if len(self._rate_stock) < 32:
+            fresh = [new_rate_token() for _ in range(32)]
+            issue = getattr(self._transport, "issue_rate_tokens", None)
+            if callable(issue):
+                await issue([rate_commitment(t) for t in fresh])
+            self._rate_stock.extend(t.hex() for t in fresh)
+            self._save_rate_stock()
+
+        features = FEATURE_ENC_HEADER | FEATURE_SEALED_SENDER
+        if self._padding:
+            features |= FEATURE_PADDING
+        if self._use_pq:
+            features |= FEATURE_PQ
+        if self._cover:
+            features |= FEATURE_COVER
+        self._v4_features = features
+
+        upload = getattr(self._directory, "upload_bundle", None)
+        opk_candidates2: list[Optional[X25519KeyPair]] = list(self._opks) or [None]
+        for opk in opk_candidates2:
+            bundle = BundleV4.create(
+                identity_ed=self._ed,
+                root_ed=self._ed,
+                x25519_identity_key=self._x.public_key,
+                signed_prekey=self._spk.public_key,
+                features=features,
+                pq_policy=1 if self._use_pq else 0,
+                device_id=0,
+                onetime_prekey=opk.public_key if opk is not None else None,
+                pq_public_key=self._pq_public if self._use_pq else None,
+                sealed_sender_pub=self._sealed_priv.public_key,
+                mailbox_token=tokens[0],
+                mailbox_epoch=epoch,
+            )
+            if callable(upload):
+                await upload(bundle.to_bytes())
+
+    def _save_rate_stock(self) -> None:
+        if self._secrets_allowed():
+            self._store.save(_RATE_STOCK_KEY, json.dumps(self._rate_stock).encode("utf-8"))
+
+    async def _next_rate_token(self) -> str:
+        if not self._rate_stock:
+            fresh = [new_rate_token() for _ in range(32)]
+            issue = getattr(self._transport, "issue_rate_tokens", None)
+            if callable(issue):
+                await issue([rate_commitment(t) for t in fresh])
+            self._rate_stock.extend(t.hex() for t in fresh)
+        token = self._rate_stock.pop()
+        self._save_rate_stock()
+        return token
 
     @property
     def identity_hex(self) -> str:
@@ -298,14 +409,19 @@ class Sibna:
         await self.close()
 
     async def close(self) -> None:
+        if self._cover_task is not None:
+            self._cover_task.cancel()
+            self._cover_task = None
         if not self._closed:
             self._closed = True
             await self._transport.close()
 
-    # ── Session management ──────────────────────────────────────────
+    # ── Session management (shared) ─────────────────────────────────
 
     def _save_session(self, peer_hex: str, session: Session) -> None:
         state = session.export_state(include_private_dh=self._secrets_allowed())
+        if self._wire == 4 and peer_hex in self._profiles:
+            state["facade_profile"] = self._profiles[peer_hex]
         if state:
             self._store.save(peer_hex, json.dumps(state).encode("utf-8"))
 
@@ -316,12 +432,16 @@ class Sibna:
         raw = self._store.load(peer_hex)
         if raw is None:
             return None
-        session = Session.import_state(json.loads(raw.decode("utf-8")))
+        decoded = json.loads(raw.decode("utf-8"))
+        if isinstance(decoded, dict) and "facade_profile" in decoded:
+            self._profiles[peer_hex] = int(decoded.pop("facade_profile"))
+        session = Session.import_state(decoded)
         self._sessions[peer_hex] = session
         return session
 
     def _drop_session(self, peer_hex: str) -> None:
         self._sessions.pop(peer_hex, None)
+        self._profiles.pop(peer_hex, None)
         self._store.delete(peer_hex)
 
     async def _fetch_peer_bundle(self, peer_hex: str) -> PreKeyBundle:
@@ -335,6 +455,8 @@ class Sibna:
         if bundle.identity_key.hex() != peer_hex:
             raise CryptoError("Fetched bundle identity does not match requested peer")
         return bundle
+
+    # ── v3 messaging ────────────────────────────────────────────────
 
     async def _outbound_session(self, peer_hex: str) -> Session:
         existing = self._load_session(peer_hex)
@@ -355,7 +477,6 @@ class Sibna:
             bundle.signed_prekey,
             True,
         )
-        # from_shared_secret does not set peer fields; the facade knows them.
         session._peer_id = bundle.identity_key  # same-package wiring
         session._role_is_initiator = True
         if result.pq_ciphertext is not None:
@@ -367,13 +488,10 @@ class Sibna:
     async def _establish_responder(
         self, peer_hex: str, ciphertext: bytes, pq_ciphertext: Optional[bytes]
     ) -> tuple[Session, bytes]:
-        """Responder X3DH with OPK-pool trials. Returns (session, plaintext)
-        for the first candidate that authenticates the first message."""
+        """v3 responder X3DH with OPK-pool trials (first authenticating wins)."""
         bundle = await self._fetch_peer_bundle(peer_hex)
         if len(ciphertext) < 32:
             raise CryptoError("Ciphertext too short to establish responder session")
-        # The first message's ratchet header carries the initiator's
-        # ephemeral public key as its DH public (see Session wiring).
         ephemeral_public = ciphertext[:32]
         candidates: list[Optional[X25519KeyPair]] = list(self._opks) + [None]
         last_error: Optional[Exception] = None
@@ -402,13 +520,7 @@ class Sibna:
             f"{pq_ciphertext is not None}, require_pq={self._use_pq})"
         ) from last_error
 
-    # ── Messaging ───────────────────────────────────────────────────
-
-    async def send(self, peer: Any, data: Any) -> None:
-        """Encrypt and send ``data`` (bytes/str/dict/list) to ``peer``."""
-        if self._closed:
-            raise SibnaError("Sibna client is closed")
-        peer_hex = _peer_hex(peer)
+    async def _send_v3(self, peer_hex: str, data: Any) -> None:
         session = await self._outbound_session(peer_hex)
         ciphertext = session.encrypt(_to_bytes(data), associated_data=_FACADE_AD)
         self._save_session(peer_hex, session)
@@ -417,14 +529,7 @@ class Sibna:
         envelope = make_signed_envelope(self._identity, peer_hex, wire_payload.hex())
         await self._transport.send_frame(json.dumps(envelope).encode("utf-8"))
 
-    async def receive(self, timeout: Optional[float] = None) -> ReceivedMessage:
-        """Await the next verified, decrypted inbound message.
-
-        Invalid-signature frames are dropped (never delivered). Raises
-        ``TimeoutError`` if nothing arrives within ``timeout`` seconds.
-        """
-        if self._closed:
-            raise SibnaError("Sibna client is closed")
+    async def _receive_v3(self, timeout: Optional[float]) -> ReceivedMessage:
         while True:
             if timeout is None:
                 frame = await self._transport.recv_frame()
@@ -433,29 +538,23 @@ class Sibna:
             try:
                 envelope = json.loads(frame.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
-                continue  # malformed frame: drop, never deliver
+                continue
             if not isinstance(envelope, dict) or "payload_hex" not in envelope:
-                continue  # control frames (acks etc.) are not messages
+                continue
             if not verify_signed_envelope(envelope):
-                continue  # fail closed: unverified envelopes are dropped
+                continue
             peer_hex = str(envelope["sender_id"]).lower()
-            pq_ciphertext, ciphertext = _unwrap_pq(bytes.fromhex(envelope["payload_hex"]))
+            pq_ct, ciphertext = _unwrap_pq(bytes.fromhex(envelope["payload_hex"]))
 
             session = self._load_session(peer_hex)
             if session is None:
-                session, plaintext = await self._establish_responder(
-                    peer_hex, ciphertext, pq_ciphertext
-                )
+                session, plaintext = await self._establish_responder(peer_hex, ciphertext, pq_ct)
                 self._save_session(peer_hex, session)
                 return ReceivedMessage(peer_id=peer_hex, data=plaintext)
             try:
                 plaintext = session.decrypt(ciphertext, associated_data=_FACADE_AD)
             except CryptoError as exc:
                 if "rekey" in str(exc):
-                    # Restored state without the DH scalar (unencrypted
-                    # store, or scalar-free export) cannot continue past a
-                    # DH rotation. Invalidate so the next outbound message
-                    # starts a fresh handshake instead of failing forever.
                     self._drop_session(peer_hex)
                     raise SibnaError(
                         "Stored session cannot continue (DH rekey required "
@@ -466,6 +565,372 @@ class Sibna:
                 raise
             self._save_session(peer_hex, session)
             return ReceivedMessage(peer_id=peer_hex, data=plaintext)
+
+    # ── Wire v4 messaging ───────────────────────────────────────────
+
+    async def _peer_info_v4(self, peer_hex: str) -> dict[str, Any]:
+        cached = self._peer_info.get(peer_hex)
+        if cached is not None:
+            return cached
+        stored = self._store.load(f"peer:{peer_hex}:bundleinfo")
+        if stored is not None:
+            info: dict[str, Any] = json.loads(stored.decode("utf-8"))
+            self._peer_info[peer_hex] = info
+            return info
+        fetch = getattr(self._directory, "fetch_bundle", None)
+        if not callable(fetch):
+            raise SibnaError("No bundle directory configured on this Sibna client")
+        # v4 directory fetch may require a rate token (data-plane bundles).
+        bundle_bytes = None
+        fetch_with_token = getattr(self._directory, "fetch_bundle_with_token", None)
+        if callable(fetch_with_token):
+            bundle_bytes = await fetch_with_token(peer_hex, await self._next_rate_token())
+        if bundle_bytes is None:
+            bundle_bytes = await fetch(peer_hex)
+        if bundle_bytes is None:
+            raise SibnaError(f"No v4 bundle published for peer {peer_hex[:16]}…")
+        bundle = BundleV4.from_bytes(bundle_bytes)
+        bundle.validate()
+        if bundle.identity_key.hex() != peer_hex:
+            raise CryptoError("Fetched BundleV4 identity does not match requested peer")
+        info = {
+            "sealed_sender_pub": bundle.sealed_sender_pub.hex(),
+            "mailbox_token": bundle.mailbox_token.hex(),
+            "mailbox_epoch": bundle.mailbox_epoch,
+            "x25519_identity": bundle.x25519_identity_key.hex(),
+            "features": bundle.features,
+        }
+        self._peer_info[peer_hex] = info
+        self._store.save(f"peer:{peer_hex}:bundleinfo", json.dumps(info).encode("utf-8"))
+        return info
+
+    async def _outbound_session_v4(self, peer_hex: str) -> Session:
+        existing = self._load_session(peer_hex)
+        if existing is not None:
+            return existing
+        fetch = getattr(self._directory, "fetch_bundle", None)
+        bundle_bytes = None
+        fetch_with_token = getattr(self._directory, "fetch_bundle_with_token", None)
+        if callable(fetch_with_token):
+            bundle_bytes = await fetch_with_token(peer_hex, await self._next_rate_token())
+        if bundle_bytes is None and callable(fetch):
+            bundle_bytes = await fetch(peer_hex)
+        if bundle_bytes is None:
+            raise SibnaError(f"No v4 bundle published for peer {peer_hex[:16]}…")
+        bundle = BundleV4.from_bytes(bundle_bytes)
+        bundle.validate()
+        if bundle.identity_key.hex() != peer_hex:
+            raise CryptoError("Fetched BundleV4 identity does not match requested peer")
+        ephemeral = X25519KeyPair.generate()
+        result = x3dh_initiator_v4(
+            identity_keypair=self._x,
+            ephemeral_keypair=ephemeral,
+            peer_bundle=bundle,
+            local_features=self._v4_features,
+            pq_required_local=self._use_pq,
+            expected_identity_key=bytes.fromhex(peer_hex),
+        )
+        session = Session.from_shared_secret(
+            result.shared_secret,
+            ephemeral.private_key_bytes,
+            bundle.signed_prekey,
+            True,
+            header_encryption_v4=True,
+        )
+        session._peer_id = bundle.identity_key
+        session._role_is_initiator = True
+        self._profiles[peer_hex] = result.profile_byte
+        self._known_peers.add(peer_hex)
+        # Cache peer info from the just-fetched bundle (no extra fetch):
+        # sealed pub + current mailbox token for subsequent sends.
+        info = {
+            "sealed_sender_pub": bundle.sealed_sender_pub.hex(),
+            "mailbox_token": bundle.mailbox_token.hex(),
+            "mailbox_epoch": bundle.mailbox_epoch,
+            "x25519_identity": bundle.x25519_identity_key.hex(),
+            "features": bundle.features,
+        }
+        self._peer_info[peer_hex] = info
+        self._store.save(f"peer:{peer_hex}:bundleinfo", json.dumps(info).encode("utf-8"))
+        if result.pq_ciphertext is not None:
+            self._pending_pq_ct[peer_hex] = result.pq_ciphertext
+        self._sessions[peer_hex] = session
+        self._save_session(peer_hex, session)
+        return session
+
+    def _ad_v4(self, peer_hex: str, peer_ed: bytes) -> bytes:
+        profile = self._profiles[peer_hex]
+        mine = self._ed.public_key
+        initiator_ed, responder_ed = (
+            (mine, peer_ed) if self._sessions[peer_hex]._role_is_initiator else (peer_ed, mine)
+        )
+        return v4_associated_data(initiator_ed, responder_ed, profile)
+
+    async def _send_inner_v4(self, peer_hex: str, framed_plaintext: bytes) -> None:
+        """Encrypt one framed inner plaintext and send as a v4 envelope."""
+        session = await self._outbound_session_v4(peer_hex)
+        info = await self._peer_info_v4(peer_hex)
+        pt = framed_plaintext
+        if self._padding:
+            pt = pad_to_bucket(pad_message(pt, PaddingMode.Standard))
+        ad = self._ad_v4(peer_hex, bytes.fromhex(peer_hex))
+        ciphertext = session.encrypt(pt, associated_data=ad)
+        self._save_session(peer_hex, session)
+
+        message_id = random_bytes(16)
+        mailbox_token_raw = bytes.fromhex(info["mailbox_token"])
+        sealed = seal_sender(
+            recipient_sealed_pub=bytes.fromhex(info["sealed_sender_pub"]),
+            mailbox_token_raw=mailbox_token_raw,
+            message_id=message_id,
+            payload=ciphertext,
+            plain=SealedSenderPlaintext(
+                sender_ed=self._ed.public_key,
+                sender_x25519=self._x.public_key,
+                sender_device=0,
+                sender_signing=self._ed.public_key,
+                expiry=int(time.time()) + 7 * 86400,
+            ),
+        )
+        envelope = {
+            "v": 4,
+            "mailbox_token": mailbox_token_raw.hex(),
+            "message_id": message_id.hex(),
+            "payload_hex": ciphertext.hex(),
+            "sealed_sender": sealed.to_json(),
+            "rate_token": await self._next_rate_token(),
+            "profile": self._profiles[peer_hex],
+            "ts": 0,
+            "compressed": False,
+        }
+        pq_ct = self._pending_pq_ct.pop(peer_hex, None)
+        if pq_ct is not None:
+            envelope["kem_ct_hex"] = pq_ct.hex()
+        await self._transport.send_frame(json.dumps(envelope).encode("utf-8"))
+
+    async def _send_v4(self, peer_hex: str, data: Any) -> None:
+        raw = _to_bytes(data)
+        if len(raw) > self._fragment_threshold:
+            msg_id = random_bytes(16)
+            chunk_size = self._fragment_threshold
+            chunks = [raw[i : i + chunk_size] for i in range(0, len(raw), chunk_size)]
+            for idx, chunk in enumerate(chunks):
+                framed = (
+                    _FRAG_MAGIC
+                    + msg_id
+                    + struct.pack("<H", idx)
+                    + struct.pack("<H", len(chunks))
+                    + chunk
+                )
+                await self._send_inner_v4(peer_hex, framed)
+        else:
+            await self._send_inner_v4(peer_hex, _MSG_MAGIC + b"\x00" + raw)
+
+    async def _send_receipt_v4(self, peer_hex: str, message_id: bytes) -> None:
+        try:
+            await self._send_inner_v4(peer_hex, _RECEIPT_MAGIC + message_id)
+        except Exception:
+            pass  # receipts are best-effort; never break delivery
+
+    async def send_cover(self, peer: Any) -> None:
+        """Send one session-bound cover dummy (wire v4, padded empty)."""
+        if self._wire != 4:
+            raise SibnaError("cover traffic requires wire=4 facade")
+        await self._send_inner_v4(_peer_hex(peer), b"")
+
+    async def _cover_loop(self) -> None:
+        import random as _random
+
+        while not self._closed:
+            await asyncio.sleep(_random.expovariate(1.0 / 5.0))
+            for peer_hex in list(self._known_peers):
+                try:
+                    await self.send_cover(peer_hex)
+                except Exception:
+                    pass
+
+    async def _receive_v4(self, timeout: Optional[float]) -> ReceivedMessage:
+        while True:
+            if timeout is None:
+                frame = await self._transport.recv_frame()
+            else:
+                frame = await asyncio.wait_for(self._transport.recv_frame(), timeout)
+            try:
+                envelope = json.loads(frame.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if not isinstance(envelope, dict) or envelope.get("v") != 4:
+                continue
+            try:
+                mailbox_token_raw = bytes.fromhex(envelope["mailbox_token"])
+                message_id = bytes.fromhex(envelope["message_id"])
+                ciphertext = bytes.fromhex(envelope["payload_hex"])
+                pq_ct = (
+                    bytes.fromhex(envelope["kem_ct_hex"]) if envelope.get("kem_ct_hex") else None
+                )
+                profile = int(envelope.get("profile", 0))
+                from .wire_v4 import SealedSenderBox
+
+                box = SealedSenderBox.from_json(envelope["sealed_sender"])
+            except (KeyError, ValueError, TypeError, ValidationError):
+                continue
+            assert self._sealed_priv is not None
+            try:
+                sealed_plain = open_sender(
+                    box=box,
+                    recipient_sealed_priv=self._sealed_priv,
+                    mailbox_token_raw=mailbox_token_raw,
+                    message_id=message_id,
+                    payload=ciphertext,
+                )
+            except Exception:
+                continue  # fail closed: cannot open sealed sender -> drop
+            now = int(time.time())
+            if sealed_plain.expiry < now:
+                continue  # expired sealed metadata
+            peer_hex = sealed_plain.sender_ed.hex()
+            self._known_peers.add(peer_hex)
+
+            session = self._load_session(peer_hex)
+            if session is None:
+                # Responder establishment with OPK-pool trials.
+                if len(ciphertext) < 32:
+                    continue
+                # v4 header: dh_pub is plaintext (first 32 bytes) AND is the
+                # initiator ephemeral only conceptually for X3DH: the first
+                # ratchet message header dh is the ephemeral by construction
+                # (initiator's initial DH key). Recover it from a v3-style
+                # peek is impossible under v4 header encryption, so the
+                # ephemeral is taken from the sealed sender's X25519 identity
+                # is WRONG — instead the initiator ephemeral is the dh_pub
+                # of the first message (plaintext in v4 by design, §7).
+                ephemeral_public = ciphertext[:32]
+                candidates: list[Optional[X25519KeyPair]] = list(self._opks) + [None]
+                established: Optional[Session] = None
+                plaintext = b""
+                last_error: Optional[Exception] = None
+                for opk in candidates:
+                    try:
+                        res_r = x3dh_responder_v4(
+                            identity_keypair=self._x,
+                            signed_prekeypair=self._spk,
+                            onetime_prekeypair=opk,
+                            peer_identity_x25519=sealed_plain.sender_x25519,
+                            peer_ephemeral=ephemeral_public,
+                            profile_byte=profile,
+                            pq_required=self._use_pq,
+                            our_pq_secret_key=self._pq_secret,
+                            peer_pq_ciphertext=pq_ct,
+                        )
+                        trial = Session.from_shared_secret(
+                            res_r.shared_secret,
+                            self._spk.private_key_bytes,
+                            ephemeral_public,
+                            False,
+                            header_encryption_v4=True,
+                        )
+                        trial._peer_id = sealed_plain.sender_ed
+                        trial._role_is_initiator = False
+                        self._profiles[peer_hex] = profile
+                        ad = self._ad_v4_for(peer_hex, sealed_plain.sender_ed)
+                        pt_try = trial.decrypt(ciphertext, associated_data=ad)
+                    except Exception as exc:  # CryptoError from DH/decrypt
+                        last_error = exc
+                        continue
+                    established = trial
+                    plaintext = pt_try
+                    break
+                if established is None:
+                    raise SibnaError(
+                        "Could not establish v4 responder session "
+                        f"(profile={profile:#x}, pq_ct={pq_ct is not None})"
+                    ) from last_error
+                session = established
+                self._sessions[peer_hex] = session
+            else:
+                self._profiles.setdefault(peer_hex, profile)
+                ad = self._ad_v4_for(peer_hex, sealed_plain.sender_ed)
+                try:
+                    plaintext = session.decrypt(ciphertext, associated_data=ad)
+                except CryptoError as exc:
+                    if "rekey" in str(exc):
+                        self._drop_session(peer_hex)
+                        raise SibnaError(
+                            "Stored v4 session cannot continue (DH rekey "
+                            "required; scalar not persisted?) — discarded"
+                        ) from exc
+                    raise
+
+            self._save_session(peer_hex, session)
+
+            body = plaintext
+            if profile & FEATURE_PADDING:
+                body = unpad_message(unpad_bucket(body))
+            if body == b"":
+                continue  # cover dummy: drop silently
+            if body.startswith(_RECEIPT_MAGIC):
+                self._receipts.append((peer_hex, body[len(_RECEIPT_MAGIC) :]))
+                continue
+            if body.startswith(_FRAG_MAGIC):
+                moff = len(_FRAG_MAGIC)
+                frag_id = body[moff : moff + 16]
+                idx = struct.unpack("<H", body[moff + 16 : moff + 18])[0]
+                total = struct.unpack("<H", body[moff + 18 : moff + 20])[0]
+                chunk = body[moff + 20 :]
+                buf = self._fragments.setdefault((peer_hex, frag_id), {"total": total, "parts": {}})
+                buf["parts"][idx] = chunk
+                if len(buf["parts"]) < total:
+                    continue
+                data = b"".join(buf["parts"][i] for i in range(total))
+                del self._fragments[(peer_hex, frag_id)]
+                asyncio.create_task(self._send_receipt_v4(peer_hex, message_id))
+                return ReceivedMessage(peer_id=peer_hex, data=data)
+            if body.startswith(_MSG_MAGIC):
+                payload = body[len(_MSG_MAGIC) + 1 :]
+                asyncio.create_task(self._send_receipt_v4(peer_hex, message_id))
+                return ReceivedMessage(peer_id=peer_hex, data=payload)
+            # Unknown inner framing: deliver raw (forward compatibility
+            # within the negotiated profile is the peer's responsibility).
+            asyncio.create_task(self._send_receipt_v4(peer_hex, message_id))
+            return ReceivedMessage(peer_id=peer_hex, data=body)
+
+    def _ad_v4_for(self, peer_hex: str, peer_ed: bytes) -> bytes:
+        profile = self._profiles[peer_hex]
+        session = self._sessions.get(peer_hex)
+        mine = self._ed.public_key
+        if session is not None and session._role_is_initiator:
+            return v4_associated_data(mine, peer_ed, profile)
+        return v4_associated_data(peer_ed, mine, profile)
+
+    # ── Public messaging ────────────────────────────────────────────
+
+    async def send(self, peer: Any, data: Any) -> None:
+        """Encrypt and send ``data`` (bytes/str/dict/list) to ``peer``."""
+        if self._closed:
+            raise SibnaError("Sibna client is closed")
+        peer_hex = _peer_hex(peer)
+        self._known_peers.add(peer_hex)
+        if self._wire == 4:
+            await self._send_v4(peer_hex, data)
+        else:
+            await self._send_v3(peer_hex, data)
+
+    async def receive(self, timeout: Optional[float] = None) -> ReceivedMessage:
+        """Await the next verified, decrypted inbound message.
+
+        Invalid frames are dropped (never delivered). Raises
+        ``TimeoutError`` if nothing arrives within ``timeout`` seconds.
+        """
+        if self._closed:
+            raise SibnaError("Sibna client is closed")
+        if self._wire == 4:
+            return await self._receive_v4(timeout)
+        return await self._receive_v3(timeout)
+
+    def pop_receipts(self) -> list[tuple[str, bytes]]:
+        """Drain received v4 delivery receipts [(peer_hex, message_id)]."""
+        receipts, self._receipts = self._receipts, []
+        return receipts
 
 
 __all__ = ["Sibna", "ReceivedMessage"]

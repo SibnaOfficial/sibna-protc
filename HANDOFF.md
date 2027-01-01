@@ -142,9 +142,10 @@ deterministic test-only (`SHA256(name)`) — **not production identities**.
      missing/malformed/forged counters refuse the load (fail closed).
      Legacy plaintext 8-byte counters are rejected — stores saved by older
      builds must be re-saved from a recovered context or recreated.
-   - **Atomic write order**: blob rename → manifest rename → counter rename
-     → anchor push (push failure now fails the save). Manifest/counter
-     writes are temp-file+rename. A crash between blob and manifest renames
+   - **Atomic write order**: all three files staged as fsynced temps →
+     anchor push → renames (blob → manifest → counter). A push failure
+     aborts the save with the previous store fully intact (tested both
+     implementations). A crash between blob and manifest renames
      is **recovered** on load (authentic newer blob + stale manifest)
      instead of bricking the store; the reverse direction is rejected.
    - **External anchor fails closed**: fetch errors refuse the load; push

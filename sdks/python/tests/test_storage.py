@@ -173,6 +173,35 @@ def test_storage_anchor_push_failure_aborts_save():
             )
 
 
+def test_storage_anchor_push_failure_preserves_previous_store():
+    store = _make_storage()
+    dev = bytes([0x07] * 16)
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "store.bin")
+        store.save(path, {"marker": 1}, sequence_number=1, device_id=dev)
+        files = [path, path + ".manifest", path + ".counter"]
+        snapshot = {p: open(p, "rb").read() for p in files}
+
+        # Anchor push fails (e.g. server-side regression rejection): the
+        # save must abort WITHOUT touching the committed local store.
+        with pytest.raises(StorageError):
+            store.save(
+                path,
+                {"marker": 2},
+                sequence_number=2,
+                device_id=dev,
+                anchor=_FakeAnchor(fail_push=True),
+            )
+
+        for p, data in snapshot.items():
+            with open(p, "rb") as f:
+                assert f.read() == data, f"{p} must be untouched after failed anchor push"
+
+        payload, _ = store.load(path)
+        assert payload["sequence_number"] == 1
+        assert payload["marker"] == 1
+
+
 def test_storage_anchor_rollback_detected():
     store = _make_storage()
     anchor = _FakeAnchor()

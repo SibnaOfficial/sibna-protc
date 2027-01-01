@@ -94,9 +94,9 @@ fn counter_mac(encryption_key: &[u8; 32], device_id: &[u8; 16], seq: u64) -> [u8
     mac.finalize().into_bytes().into()
 }
 
-/// Write `bytes` to `path` atomically: write+fsync a sibling temp file,
-/// then rename over the destination.
-fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> ProtocolResult<()> {
+/// Write `bytes` to a sibling temp file (`<path>.tmp`), fsync it, and
+/// return the temp path. The caller renames it into place when ready.
+fn write_tmp_sibling(path: &std::path::Path, bytes: &[u8]) -> ProtocolResult<std::path::PathBuf> {
     use std::io::Write;
     let tmp_path = std::path::PathBuf::from(format!("{}.tmp", path.display()));
     let mut file = std::fs::File::create(&tmp_path).map_err(|_| ProtocolError::StorageError)?;
@@ -104,8 +104,7 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> ProtocolResult<()> {
         .map_err(|_| ProtocolError::StorageError)?;
     file.sync_all().map_err(|_| ProtocolError::StorageError)?;
     drop(file);
-    std::fs::rename(&tmp_path, path).map_err(|_| ProtocolError::StorageError)?;
-    Ok(())
+    Ok(tmp_path)
 }
 
 /// Unified secure storage handler
@@ -221,18 +220,17 @@ impl SecureStorage {
         let manifest_bytes = bincode::serde::encode_to_vec(&manifest, bincode::config::legacy())
             .map_err(|_| ProtocolError::SerializationError)?;
 
-        // Write order (crash safety): blob first, then manifest, then the
-        // authenticated counter, then the external anchor. A crash before
-        // the blob rename leaves the previous consistent state untouched;
-        // a crash after the blob rename but before the manifest rename is
-        // detected and recovered on load (see load_context). The previous
-        // order (manifest before rename) could brick the store on crash.
-        std::fs::rename(&tmp_path, path).map_err(|_| ProtocolError::StorageError)?;
-
+        // Stage manifest + counter temp files WITHOUT renaming yet, push
+        // the external anchor, and only then commit the three renames.
+        // If the anchor push fails (e.g. the server rejects the sequence
+        // as a regression), the save aborts with the previous store on
+        // disk fully intact — no half-committed state. (Availability was
+        // enforced above; a successful push followed by a crash before
+        // the renames leaves the anchor ahead, which anchor-aware loads
+        // fail closed on — secure, and unanchored loads still work.)
         let manifest_path = path.with_extension("manifest");
-        write_atomic(&manifest_path, &manifest_bytes)?;
+        let manifest_tmp = write_tmp_sibling(&manifest_path, &manifest_bytes)?;
 
-        // Authenticated monotonic counter OUTSIDE the blob/manifest pair.
         let counter_path = path.with_extension("counter");
         let mut counter_bytes = Vec::with_capacity(8 + 32);
         counter_bytes.extend_from_slice(&payload.sequence_number.to_le_bytes());
@@ -241,17 +239,25 @@ impl SecureStorage {
             &device_id,
             payload.sequence_number,
         ));
-        write_atomic(&counter_path, &counter_bytes)?;
+        let counter_tmp = write_tmp_sibling(&counter_path, &counter_bytes)?;
 
-        // Push to the external anchor LAST, and fail the save if the push
-        // fails (fail-safe): a save that was not anchored must not be
-        // reported as successful, otherwise a later rollback could go
-        // undetected by the anchor. (Availability was enforced above.)
         if let Some(anchor) = anchor {
             // Derive u64 device_id from first 8 bytes of [u8;16]
             let device_id_u64 = u64::from_le_bytes(device_id[..8].try_into().unwrap_or([0u8; 8]));
-            anchor.push_anchor(device_id_u64, payload.sequence_number)?;
+            if let Err(e) = anchor.push_anchor(device_id_u64, payload.sequence_number) {
+                let _ = std::fs::remove_file(&tmp_path);
+                let _ = std::fs::remove_file(&manifest_tmp);
+                let _ = std::fs::remove_file(&counter_tmp);
+                return Err(e);
+            }
         }
+
+        // Commit order (crash safety): blob, manifest, counter. A crash
+        // after the blob rename but before the manifest rename is
+        // detected and recovered on load (see load_context).
+        std::fs::rename(&tmp_path, path).map_err(|_| ProtocolError::StorageError)?;
+        std::fs::rename(&manifest_tmp, &manifest_path).map_err(|_| ProtocolError::StorageError)?;
+        std::fs::rename(&counter_tmp, &counter_path).map_err(|_| ProtocolError::StorageError)?;
 
         // Lock released on return by `LockGuard::drop`.
         Ok(())

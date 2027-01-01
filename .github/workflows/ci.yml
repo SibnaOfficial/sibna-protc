@@ -80,7 +80,7 @@ jobs:
       - run: cargo test --no-default-features --features p2p,pqc -p sibna-core --test integration --test gen_interop_vectors --test debug_x3dh --test proptest_properties --test statistical_timing_test -- --test-threads=1
       # Build sibna-server binary required by sibna-tests attack_tests (needs target/debug/sibna-server)
       - run: cargo build -p sibna-server --bin sibna-server
-      - run: cargo test --no-default-features --features p2p -p sibna-tests --test integration_tests --test attack_tests --test multi_device_tests -- --test-threads=1
+      - run: cargo test --no-default-features --features p2p -p sibna-tests --test integration_tests --test attack_tests --test multi_device_tests --test cover_traffic_tests --test storage_anchor_tests --test group_interop_tests -- --test-threads=1
 
   test-proptest:
     name: Property-Based Tests
@@ -309,7 +309,9 @@ jobs:
   test-attack:
     name: Security Audit Tests
     runs-on: ubuntu-latest
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Runs on every push (not schedule-only): the suite is fast (~1 min)
+    # and is the security gate for server-facing changes. The command
+    # must target sibna-tests (attack_tests.rs lives there, not in core).
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

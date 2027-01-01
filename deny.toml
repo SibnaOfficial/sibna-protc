@@ -58,10 +58,6 @@ ignore = [
     # pin-utils is unmaintained (RUSTSEC-2026-0441) - transitive from nix/webrtc-util
     # No safe upgrade available; used transitively via webrtc-util -> stun -> nix
     "RUSTSEC-2026-0441",
-    # tokio AsyncFd unsound (RUSTSEC-2026-0386) - tokio 1.44.2
-    # MSRV 1.75 requires tokio <1.52; fixed in 1.51.6+ but 1.52+ needs Rust 1.75+
-    # We accept this risk for MSRV 1.75 compatibility; tracked for future upgrade
-    "RUSTSEC-2026-0386",
     # lz4_flex block-decode leak (RUSTSEC-2026-0041) - lz4_flex 0.10.0
     # Advisory: "Only the block-based APIs are affected. All frame APIs are
     # unaffected." Sibna uses ONLY frame APIs (compress_prepend_size /

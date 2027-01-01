@@ -596,6 +596,55 @@ fn test_anchor_push_failure_fails_save() {
 }
 
 #[test]
+fn test_anchor_push_failure_preserves_previous_store() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    let (k, salt, ks, sm, gm, dev) = fresh_parts();
+
+    // Establish a good seq=1 store and snapshot all three files.
+    save_seq(&path, &k, &salt, &ks, &sm, &gm, 1, dev);
+    let manifest_path = path.with_extension("manifest");
+    let counter_path = path.with_extension("counter");
+    let blob_before = std::fs::read(&path).unwrap();
+    let manifest_before = std::fs::read(&manifest_path).unwrap();
+    let counter_before = std::fs::read(&counter_path).unwrap();
+
+    // A save whose anchor push fails must abort WITHOUT touching the
+    // previously committed store files.
+    let result = SecureStorage::save_context(
+        &path,
+        &k,
+        &salt,
+        &ks,
+        &sm,
+        &gm,
+        2,
+        dev,
+        Some(&FailingAnchor),
+    );
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        blob_before,
+        "blob must be untouched"
+    );
+    assert_eq!(
+        std::fs::read(&manifest_path).unwrap(),
+        manifest_before,
+        "manifest must be untouched"
+    );
+    assert_eq!(
+        std::fs::read(&counter_path).unwrap(),
+        counter_before,
+        "counter must be untouched"
+    );
+
+    // And the previous store still loads as seq=1.
+    let (payload, _) = SecureStorage::load_context(&path, &k, None).unwrap();
+    assert_eq!(payload.sequence_number, 1);
+}
+
+#[test]
 fn test_crash_window_recovery_and_rollback_rejection() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("test.db");

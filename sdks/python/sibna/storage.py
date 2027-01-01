@@ -196,14 +196,15 @@ class SecureStorage:
         # tampering with the stored salt makes decryption fail.
         encrypted = chacha20_poly1305_encrypt(enc_key, plaintext, STORAGE_AEAD_CONTEXT + salt)
 
-        # Atomic write: MAGIC || SALT || encrypted
+        # Stage all three files as temps first (no renames yet): if the
+        # anchor push below fails, the previously committed store stays
+        # fully intact. MAGIC || SALT || encrypted:
         blob = STORAGE_MAGIC + salt + encrypted
         tmp_path = path + ".tmp"
         with open(tmp_path, "wb") as f:
             f.write(blob)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, path)
 
         # Manifest (MAC key is a dedicated subkey, never the AEAD key)
         blob_hash = sha256(encrypted)
@@ -224,7 +225,6 @@ class SecureStorage:
             _json.dump(manifest, f, sort_keys=True)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_manifest, manifest_path)
 
         # Anchor the monotonic sequence counter OUTSIDE the blob/manifest pair
         # (audit: old (blob, manifest) snapshots can both verify internally, so
@@ -242,21 +242,39 @@ class SecureStorage:
                 f.write(struct.pack("<Q", seq) + counter_mac)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_counter, counter_path)
-            # fsync the directory so the counter rename is durable.
-            try:
-                dir_fd = os.open(os.path.dirname(os.path.abspath(path)) or ".", os.O_RDONLY)
-                os.fsync(dir_fd)
-                os.close(dir_fd)
-            except OSError:
-                pass
         except OSError as exc:
             raise StorageError("Failed to persist storage sequence anchor") from exc
 
+        # External anchor push BEFORE committing any rename: if it fails,
+        # clean up the staged temps and abort with the previous store
+        # fully intact (a half-committed save must never happen). A
+        # successful push followed by a crash before the renames leaves
+        # the anchor ahead of the local files — anchor-aware loads then
+        # fail closed, which is the secure direction.
         if anchor is not None:
             if device_id is None:
                 raise ValidationError("device_id is required when a storage anchor is configured")
-            _anchor_push(anchor, _anchor_device_u64(device_id), seq)
+            try:
+                _anchor_push(anchor, _anchor_device_u64(device_id), seq)
+            except Exception:
+                for tmp in (tmp_path, tmp_manifest, tmp_counter):
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                raise
+
+        # Commit: blob, manifest, counter (in crash-safe order; the load
+        # path recovers a crash between the blob and manifest renames).
+        os.replace(tmp_path, path)
+        os.replace(tmp_manifest, manifest_path)
+        os.replace(tmp_counter, counter_path)
+        try:
+            dir_fd = os.open(os.path.dirname(os.path.abspath(path)) or ".", os.O_RDONLY)
+            os.fsync(dir_fd)
+            os.close(dir_fd)
+        except OSError:
+            pass
 
         return salt
 

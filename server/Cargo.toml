@@ -43,6 +43,7 @@ subtle = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+x25519-dalek = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio-tungstenite = "0.24"
 jsonwebtoken = "9.3"

@@ -261,7 +261,7 @@ server state*, not protection against a global passive observer.
 |---|---|---|
 | `POST /v4/mailboxes/register` | control | JWT |
 | `POST /v4/tokens/issue` | control | JWT |
-| `POST /v1/prekeys/upload` (v4 bundles accepted) | control | JWT (owner-bound) |
+| `POST /v4/prekeys/upload` (BundleV4; keys `v4prekey:{root}:{device}:{bundle_id}` allow multiple bundles/device) | control | JWT (owner-bound) |
 | `GET /v4/prekeys/{user_id}` | data | rate token (`X-Sibna-Rate-Token`) |
 | `POST /v4/messages/send` | data | rate token (body) |
 | `GET /v4/mailbox/inbox?token=` | data | token capability |

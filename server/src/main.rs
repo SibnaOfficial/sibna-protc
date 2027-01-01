@@ -48,6 +48,7 @@ use tower_http::{
     limit::RequestBodyLimitLayer,
     trace::TraceLayer,
 };
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 // Shared application state
@@ -229,7 +230,10 @@ pub async fn run_server(
         cooldown: Duration::from_millis(300),
         burst_size: 10,
     };
-    limiter.add_limit("inbox_fetch".to_string(), inbox_limit);
+    limiter.add_limit("inbox_fetch".to_string(), inbox_limit.clone());
+    // Wire v4 data-plane operations share the prekey/message budgets.
+    limiter.add_limit("v4_send".to_string(), prekey_limit.clone());
+    limiter.add_limit("v4_prekey_fetch".to_string(), prekey_limit.clone());
 
     let rt_state = Arc::new(RuntimeState {
         limiter: Arc::new(limiter),
@@ -260,6 +264,11 @@ pub async fn run_server(
         .route("/v1/storage/anchor", post(storage_anchor_push_handler))
         .route("/v1/storage/anchor", get(storage_anchor_fetch_handler))
         .route("/v1/storage/device-link", post(storage_device_link_handler))
+        // Wire v4 control plane (JWT): mailbox registration, blind rate
+        // token issuance, v4 bundle upload. See WIRE_V4_SPECIFICATION.md §11.
+        .route("/v4/mailboxes/register", post(register_mailboxes_v4_handler))
+        .route("/v4/tokens/issue", post(issue_rate_tokens_v4_handler))
+        .route("/v4/prekeys/upload", post(upload_prekey_v4_handler))
         .layer(middleware::from_fn_with_state(state.clone(), ip_rate_limit));
 
     // CORS (audit M1): the relay API is consumed by native/desktop/IoT
@@ -308,6 +317,11 @@ pub async fn run_server(
         .route("/health", get(health_handler))
         .route("/v1/messages/send", post(send_message_handler))
         .route("/v1/messages/inbox", get(inbox_handler))
+        // Wire v4 data plane (NO JWT): rate-token authenticated send,
+        // mailbox-capability inbox fetch, rate-token bundle fetch.
+        .route("/v4/messages/send", post(send_message_v4_handler))
+        .route("/v4/mailbox/inbox", get(inbox_v4_handler))
+        .route("/v4/prekeys/:user_id", get(fetch_prekey_v4_handler))
         .route("/ws", get(ws::ws_handler))
         .merge(protected)
         .layer(TraceLayer::new_for_http())
@@ -1051,6 +1065,345 @@ async fn send_message_handler(
 #[derive(Deserialize)]
 struct InboxQuery {
     identity_key_hex: String,
+}
+
+// ─── Wire v4 handlers (WIRE_V4_SPECIFICATION.md §11) ────────────────────────
+// Control plane (JWT): mailbox registration, blind rate-token issuance,
+// v4 bundle upload. Data plane (NO JWT): rate-token send, token-capability
+// inbox fetch, rate-token bundle fetch. v4 state lives in the existing
+// redb trees under v4-prefixed keys (no schema migration for v3 data):
+//   queue:  v4mb:{token_id} -> valid_to_epoch(u64 LE)
+//           v4q:{token_id}:{message_id} -> EnvelopeV4 JSON
+//   dedup:  rate:{commitment} -> "1" | quota4:{account}:{epoch} -> u64 LE
+//           dedup4:{token_id}:{message_id} -> ts(i64 LE)
+//   prekeys: v4prekey:{root_hex}:{device}:{bundle_id_hex} -> BundleV4 bytes
+
+const RATE_TOKEN_QUOTA_PER_EPOCH: u64 = 1024;
+const RATE_TOKEN_DOMAIN_V4: &[u8] = b"SibnaRateTokenV4";
+
+fn v4_now_unix() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn v4_valid_hex64(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn rate_commitment(token_hex: &str) -> Option<String> {
+    let token = hex::decode(token_hex).ok()?;
+    if token.len() != 32 {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(RATE_TOKEN_DOMAIN_V4);
+    hasher.update(&token);
+    Some(hex::encode(hasher.finalize()))
+}
+
+/// Atomically spend a single-use blind rate token. Returns true iff the
+/// commitment existed (and is now consumed).
+fn spend_rate_token(state: &AppState, token_hex: &str) -> bool {
+    let Some(commitment) = rate_commitment(token_hex) else {
+        return false;
+    };
+    let key = format!("rate:{commitment}");
+    matches!(state.db.tree_dedup.remove(key.as_bytes()), Ok(Some(_)))
+}
+
+#[derive(Deserialize)]
+struct RegisterMailboxesRequest {
+    token_hashes: Vec<String>,
+    epoch: u64,
+}
+
+async fn register_mailboxes_v4_handler(
+    AuthUser(_claims): AuthUser,
+    State(state): State<AppState>,
+    Json(payload): Json<RegisterMailboxesRequest>,
+) -> impl IntoResponse {
+    // Client sends SHA256(token) hashes only — raw mailbox tokens never
+    // reach the server at registration (capability stays with the client).
+    for hash in &payload.token_hashes {
+        if !v4_valid_hex64(hash) {
+            return (StatusCode::BAD_REQUEST, "token_hashes must be 64 hex chars").into_response();
+        }
+    }
+    let valid_to_epoch = payload.epoch + 7; // 7-day grace past epoch (spec §6)
+    let value = valid_to_epoch.to_le_bytes();
+    for hash in &payload.token_hashes {
+        let key = format!("v4mb:{hash}");
+        if state.db.tree_queue.insert(key.as_bytes(), &value).is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "registered": payload.token_hashes.len() })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct IssueTokensRequest {
+    commitments: Vec<String>,
+}
+
+async fn issue_rate_tokens_v4_handler(
+    AuthUser(claims): AuthUser,
+    State(state): State<AppState>,
+    Json(payload): Json<IssueTokensRequest>,
+) -> impl IntoResponse {
+    // Blind issuance (v4.0 hash-commit, spec §9): commitments arrive over
+    // the authenticated control plane; stored WITHOUT account attribution.
+    for c in &payload.commitments {
+        if !v4_valid_hex64(c) {
+            return (StatusCode::BAD_REQUEST, "commitments must be 64 hex chars").into_response();
+        }
+    }
+    let epoch_day = (v4_now_unix() / 86_400) as u64;
+    let quota_key = format!("quota4:{}:{epoch_day}", claims.sub);
+    let current: u64 = state
+        .db
+        .tree_dedup
+        .get(quota_key.as_bytes())
+        .ok()
+        .flatten()
+        .and_then(|b| {
+            if b.len() == 8 {
+                u64::from_le_bytes(b.try_into().unwrap_or([0u8; 8])).into()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    if current + payload.commitments.len() as u64 > RATE_TOKEN_QUOTA_PER_EPOCH {
+        return (StatusCode::TOO_MANY_REQUESTS, "rate token quota exceeded for epoch").into_response();
+    }
+    for c in &payload.commitments {
+        let key = format!("rate:{c}");
+        if state.db.tree_dedup.insert(key.as_bytes(), b"1").is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
+    let new_count = current + payload.commitments.len() as u64;
+    if state
+        .db
+        .tree_dedup
+        .insert(quota_key.as_bytes(), &new_count.to_le_bytes())
+        .is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "issued": payload.commitments.len() })),
+    )
+        .into_response()
+}
+
+async fn upload_prekey_v4_handler(
+    AuthUser(claims): AuthUser,
+    State(state): State<AppState>,
+    Json(payload): Json<UploadPrekeyRequest>,
+) -> impl IntoResponse {
+    let bundle_bytes = match hex::decode(&payload.bundle_hex) {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::BAD_REQUEST, "Invalid hex encoding").into_response(),
+    };
+    let bundle = match sibna_core::wire_v4::BundleV4::from_bytes(&bundle_bytes) {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::BAD_REQUEST, "Malformed BundleV4").into_response(),
+    };
+    if bundle.validate(v4_now_unix().max(0) as u64).is_err() {
+        return (StatusCode::BAD_REQUEST, "Invalid BundleV4").into_response();
+    }
+    // Identity binding (same rule as v3 upload, audit H2).
+    if hex::encode(bundle.identity_key) != claims.sub {
+        return (
+            StatusCode::FORBIDDEN,
+            "Bundle identity key does not match authenticated JWT subject",
+        )
+            .into_response();
+    }
+    let db_key = format!(
+        "v4prekey:{}:{}:{}",
+        hex::encode(bundle.root_identity_key),
+        bundle.device_id,
+        hex::encode(bundle.bundle_id)
+    );
+    if matches!(state.db.tree_prekeys.get(db_key.as_bytes()), Ok(Some(_))) {
+        return (StatusCode::CONFLICT, "bundle_id already present").into_response();
+    }
+    if state
+        .db
+        .tree_prekeys
+        .insert(db_key.as_bytes(), &bundle_bytes)
+        .is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    StatusCode::OK.into_response()
+}
+
+async fn fetch_prekey_v4_handler(
+    Path(root_id): Path<String>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    // Data-plane fetch: single-use blind rate token, NO JWT (spec §6.4) —
+    // the server learns the target identity + time, not the fetcher account.
+    let Some(token) = headers
+        .get("x-sibna-rate-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+    else {
+        return (StatusCode::UNAUTHORIZED, "Missing rate token").into_response();
+    };
+    if !spend_rate_token(&state, &token) {
+        return (StatusCode::UNAUTHORIZED, "Invalid or spent rate token").into_response();
+    }
+    if let Err(r) = enforce_rate_limit(&state.rt.limiter, "v4_prekey_fetch", &addr, &root_id) {
+        return r;
+    }
+    if !v4_valid_hex64(&root_id) {
+        return (StatusCode::BAD_REQUEST, "Invalid user_id format").into_response();
+    }
+    let prefix = format!("v4prekey:{root_id}:");
+    let now = v4_now_unix().max(0) as u64;
+    if let Some((key, bundle_bytes)) = state.db.tree_prekeys.scan_prefix(prefix.as_bytes()).into_iter().next() {
+        // Claim (delete) exactly one bundle per fetch, as in v3.
+        let _ = state.db.tree_prekeys.remove(key.as_slice());
+        if let Ok(bundle) = sibna_core::wire_v4::BundleV4::from_bytes(&bundle_bytes) {
+            if bundle.validate(now).is_ok() {
+                return (
+                    StatusCode::OK,
+                    Json(FetchPrekeyResponse {
+                        bundles_hex: vec![hex::encode(&bundle_bytes)],
+                    }),
+                )
+                    .into_response();
+            }
+        }
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+async fn send_message_v4_handler(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<AppState>,
+    Json(mut envelope): Json<sibna_core::wire_v4::EnvelopeV4>,
+) -> impl IntoResponse {
+    // Format validation (no identity is present to validate against).
+    if envelope.v != 4 {
+        return (StatusCode::BAD_REQUEST, "unsupported envelope version").into_response();
+    }
+    let token_bytes: Vec<u8> = match hex::decode(&envelope.mailbox_token) {
+        Ok(b) if b.len() == 32 => b,
+        _ => return (StatusCode::BAD_REQUEST, "invalid mailbox_token").into_response(),
+    };
+    let token_arr: [u8; 32] = token_bytes.clone().try_into().unwrap_or([0u8; 32]);
+    let token_id = sibna_core::wire_v4::mailbox_token_id(&token_arr);
+    if hex::decode(&envelope.message_id).map(|b| b.len() != 16).unwrap_or(true) {
+        return (StatusCode::BAD_REQUEST, "invalid message_id").into_response();
+    }
+    if hex::decode(&envelope.payload_hex).is_err() {
+        return (StatusCode::BAD_REQUEST, "invalid payload_hex").into_response();
+    }
+    if let Some(kem) = &envelope.kem_ct_hex {
+        match hex::decode(kem) {
+            Ok(b) if b.len() == 1088 => {}
+            _ => return (StatusCode::BAD_REQUEST, "invalid kem_ct_hex length").into_response(),
+        }
+    }
+    if envelope.sealed_sender.to_box().is_err() {
+        return (StatusCode::BAD_REQUEST, "invalid sealed_sender").into_response();
+    }
+    if let Err(r) = enforce_rate_limit(&state.rt.limiter, "v4_send", &addr, &token_id) {
+        return r;
+    }
+    // Authenticate the data plane by single-use blind token BEFORE any
+    // dedup insertion (same anti-poisoning order as v3, audit C4).
+    if !spend_rate_token(&state, &envelope.rate_token) {
+        return (StatusCode::UNAUTHORIZED, "Invalid or spent rate token").into_response();
+    }
+    // Mailbox must be registered (hash lookup; raw token never stored).
+    let now = v4_now_unix();
+    let current_epoch = (now / 86_400) as u64;
+    match state.db.tree_queue.get(format!("v4mb:{token_id}").as_bytes()) {
+        Ok(Some(valid_to)) if valid_to.len() == 8 => {
+            let valid_to_epoch = u64::from_le_bytes(valid_to.try_into().unwrap_or([0u8; 8]));
+            if current_epoch > valid_to_epoch {
+                return (StatusCode::GONE, "mailbox token expired").into_response();
+            }
+        }
+        _ => return (StatusCode::NOT_FOUND, "unknown mailbox token").into_response(),
+    }
+    // Dedup scoped to mailbox+message, 48h window (after token spend).
+    let dedup_key = format!("dedup4:{token_id}:{}", envelope.message_id);
+    if let Ok(Some(existing)) = state.db.tree_dedup.get(dedup_key.as_bytes()) {
+        if existing.len() == 8 {
+            let ts = i64::from_le_bytes(existing.try_into().unwrap_or([0u8; 8]));
+            if ts > now - 48 * 3600 {
+                return (StatusCode::CONFLICT, "duplicate message_id").into_response();
+            }
+        }
+    }
+    envelope.ts = now; // server re-stamps (authentication via sealed AD)
+    let queue_key = format!("v4q:{token_id}:{}", envelope.message_id);
+    let stored = match serde_json::to_vec(&envelope) {
+        Ok(v) => v,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    if state.db.tree_queue.insert(queue_key.as_bytes(), &stored).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let _ = state
+        .db
+        .tree_dedup
+        .insert(dedup_key.as_bytes(), &now.to_le_bytes());
+    info!("v4 message queued for mailbox {}", &token_id[..8]);
+    (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "queued" }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct InboxV4Query {
+    token: String,
+}
+
+async fn inbox_v4_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<InboxV4Query>,
+) -> impl IntoResponse {
+    // Capability fetch: possession of the raw mailbox token is authority.
+    // The server hashes it immediately; raw tokens are never stored/logged.
+    let token_bytes: Vec<u8> = match hex::decode(&q.token) {
+        Ok(b) if b.len() == 32 => b,
+        _ => return (StatusCode::BAD_REQUEST, "invalid token").into_response(),
+    };
+    let token_arr: [u8; 32] = token_bytes.try_into().unwrap_or([0u8; 32]);
+    let token_id = sibna_core::wire_v4::mailbox_token_id(&token_arr);
+    let prefix = format!("v4q:{token_id}:");
+    let now = v4_now_unix();
+    let mut messages: Vec<sibna_core::wire_v4::EnvelopeV4> = Vec::new();
+    let mut to_delete = Vec::new();
+    for (key, value) in state.db.tree_queue.scan_prefix(prefix.as_bytes()) {
+        to_delete.push(key);
+        if let Ok(env) = serde_json::from_slice::<sibna_core::wire_v4::EnvelopeV4>(&value) {
+            if env.ts > 0 && now - env.ts <= 7 * 86_400 {
+                messages.push(env);
+            }
+        }
+    }
+    messages.sort_by_key(|m| m.ts);
+    for key in to_delete {
+        state.db.tree_queue.remove(key).ok();
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "messages": messages, "count": messages.len() })),
+    )
+        .into_response()
 }
 
 async fn inbox_handler(

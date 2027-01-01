@@ -115,6 +115,78 @@ def test_storage_crash_window_recovery():
         assert payload["sequence_number"] == 6
 
 
+class _FakeAnchor:
+    """In-memory anchor double: records pushes, serves fetches."""
+
+    def __init__(self, fail_fetch=False, fail_push=False):
+        self.stored = {}
+        self.pushes = []
+        self.fail_fetch = fail_fetch
+        self.fail_push = fail_push
+
+    def push_anchor(self, device_id, sequence_number):
+        if self.fail_push:
+            raise RuntimeError("anchor unavailable")
+        self.pushes.append((device_id, sequence_number))
+        self.stored[device_id] = sequence_number
+
+    def fetch_anchor(self, device_id):
+        if self.fail_fetch:
+            raise RuntimeError("anchor unavailable")
+        return self.stored.get(device_id)
+
+
+def test_storage_anchor_roundtrip():
+    store = _make_storage()
+    anchor = _FakeAnchor()
+    dev = bytes([0x07] * 16)
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "store.bin")
+        store.save(path, {"sessions": {}}, sequence_number=3, device_id=dev, anchor=anchor)
+        assert anchor.pushes == [(int.from_bytes(dev[:8], "little"), 3)]
+        payload, _ = store.load(path, anchor=anchor)
+        assert payload["sequence_number"] == 3
+
+
+def test_storage_anchor_fetch_failure_rejected():
+    store = _make_storage()
+    dev = bytes([0x07] * 16)
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "store.bin")
+        store.save(path, {"sessions": {}}, sequence_number=1, device_id=dev)
+        with pytest.raises(StorageError):
+            store.load(path, anchor=_FakeAnchor(fail_fetch=True))
+
+
+def test_storage_anchor_push_failure_aborts_save():
+    store = _make_storage()
+    dev = bytes([0x07] * 16)
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "store.bin")
+        with pytest.raises(StorageError):
+            store.save(
+                path,
+                {"sessions": {}},
+                sequence_number=1,
+                device_id=dev,
+                anchor=_FakeAnchor(fail_push=True),
+            )
+
+
+def test_storage_anchor_rollback_detected():
+    store = _make_storage()
+    anchor = _FakeAnchor()
+    dev = bytes([0x07] * 16)
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "store.bin")
+        store.save(path, {"sessions": {}}, sequence_number=1, device_id=dev, anchor=anchor)
+        # Server anchor has since advanced to 9 (another device/session):
+        # this local payload (seq=1) is a rollback relative to it.
+        anchor.stored[int.from_bytes(dev[:8], "little")] = 9
+        with pytest.raises(StorageError):
+            store.load(path, anchor=anchor)
+
+
 def test_storage_rollback_rejected():
     store = _make_storage()
     with tempfile.TemporaryDirectory() as d:

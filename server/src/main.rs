@@ -257,6 +257,7 @@ pub async fn run_server(
         .route("/v1/prekeys/:user_id", delete(delete_prekey_handler))
         .route("/v1/storage/anchor", post(storage_anchor_push_handler))
         .route("/v1/storage/anchor", get(storage_anchor_fetch_handler))
+        .route("/v1/storage/device-link", post(storage_device_link_handler))
         .layer(middleware::from_fn_with_state(state.clone(), ip_rate_limit));
 
     // CORS (audit M1): the relay API is consumed by native/desktop/IoT
@@ -701,7 +702,82 @@ struct StorageAnchorFetchResponse {
     sequence_number: Option<u64>,
 }
 
+/// Domain separator for storage-anchor device registration signatures.
+const STORAGE_ANCHOR_DEVICE_DOMAIN: &[u8] = b"SibnaStorageAnchorDevice_v1\x00";
+
+#[derive(Deserialize)]
+struct StorageDeviceLinkRequest {
+    /// Device ID (u64) to register for the authenticated identity
+    device_id: u64,
+    /// Ed25519 signature (hex) over
+    /// `SibnaStorageAnchorDevice_v1\0 || identity_pub(32) || device_id(u64 LE)`
+    signature_hex: String,
+}
+
+/// Register a device for the authenticated identity's storage anchor.
+///
+/// Requires an Ed25519 signature by the account identity key over the
+/// domain-separated device binding, so only the identity owner can link
+/// devices. Anchor pushes for unregistered devices are rejected.
+async fn storage_device_link_handler(
+    AuthUser(claims): AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<StorageDeviceLinkRequest>,
+) -> impl IntoResponse {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    if claims.sub.len() != 64 {
+        return (StatusCode::BAD_REQUEST, "Invalid subject format").into_response();
+    }
+    let user_pub = match hex::decode(&claims.sub) {
+        Ok(b) if b.len() == 32 => b,
+        _ => return (StatusCode::BAD_REQUEST, "Invalid subject key").into_response(),
+    };
+    let sig_bytes = match hex::decode(&req.signature_hex) {
+        Ok(b) if b.len() == 64 => b,
+        _ => return (StatusCode::BAD_REQUEST, "Invalid signature").into_response(),
+    };
+    let mut payload = Vec::with_capacity(STORAGE_ANCHOR_DEVICE_DOMAIN.len() + 32 + 8);
+    payload.extend_from_slice(STORAGE_ANCHOR_DEVICE_DOMAIN);
+    payload.extend_from_slice(&user_pub);
+    payload.extend_from_slice(&req.device_id.to_le_bytes());
+
+    let vk = match VerifyingKey::from_bytes(user_pub.as_slice().try_into().unwrap_or(&[0u8; 32])) {
+        Ok(vk) => vk,
+        Err(_) => return (StatusCode::BAD_REQUEST, "Invalid subject key").into_response(),
+    };
+    let sig_arr: [u8; 64] = sig_bytes.as_slice().try_into().unwrap_or([0u8; 64]);
+    if vk
+        .verify(&payload, &Signature::from_bytes(&sig_arr))
+        .is_err()
+    {
+        return (StatusCode::UNAUTHORIZED, "Invalid device-link signature").into_response();
+    }
+
+    let key = format!("devlink:{}:{}", claims.sub, req.device_id);
+    match state
+        .db
+        .tree_device_links
+        .insert(key.as_bytes(), b"1".as_ref())
+    {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(e) => {
+            tracing::error!("Failed to store device link: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to register device",
+            )
+                .into_response()
+        }
+    }
+}
+
 /// Push the latest storage sequence number to the server anchor.
+///
+/// Monotonicity is enforced atomically (compare-and-set-max): a higher
+/// sequence is accepted, an equal sequence is an idempotent retry, and a
+/// lower sequence is rejected with 409 — an authenticated request can
+/// never lower the anchor. The device must first be registered via
+/// `POST /v1/storage/device-link`.
 async fn storage_anchor_push_handler(
     AuthUser(claims): AuthUser,
     State(state): State<AppState>,
@@ -712,20 +788,35 @@ async fn storage_anchor_push_handler(
         return (StatusCode::FORBIDDEN, "Cannot push anchor for another user").into_response();
     }
 
-    // Device ID must match one of the user's linked devices
-    // For simplicity, we accept any device_id but in production
-    // you would verify against the device linking table.
-    // TODO: Add device_id verification when device linking is implemented.
+    // The device must be registered (identity-signed device link).
+    let dev_key = format!("devlink:{}:{}", req.user_id, req.device_id);
+    match state.db.tree_device_links.get(dev_key.as_bytes()) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::FORBIDDEN,
+                "Device not registered — register via /v1/storage/device-link first",
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!("Failed to check device link: {}", e);
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to store anchor").into_response();
+        }
+    }
 
     let key = format!("{}:{}", req.user_id, req.device_id);
-    let value = req.sequence_number.to_le_bytes();
-
     match state
         .db
         .tree_storage_counter
-        .insert(key.as_bytes(), value.as_ref())
+        .cas_max_u64(key.as_bytes(), req.sequence_number)
     {
-        Ok(()) => StatusCode::OK.into_response(),
+        Ok(true) => StatusCode::OK.into_response(),
+        Ok(false) => (
+            StatusCode::CONFLICT,
+            "Sequence regression rejected — anchor is monotonic",
+        )
+            .into_response(),
         Err(e) => {
             tracing::error!("Failed to store storage anchor: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Failed to store anchor").into_response()
@@ -734,20 +825,15 @@ async fn storage_anchor_push_handler(
 }
 
 /// Fetch the latest stored sequence number from the server anchor.
+///
+/// The identity is taken from the authenticated JWT subject (`claims.sub`)
+/// — the route carries no user_id path parameter. Query: `?device_id=<u64>`.
 async fn storage_anchor_fetch_handler(
-    Path(user_id): Path<String>,
     AuthUser(claims): AuthUser,
     State(state): State<AppState>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
-    // Verify the caller owns the identity (or is fetching their own)
-    if claims.sub != user_id {
-        return (
-            StatusCode::FORBIDDEN,
-            "Cannot fetch anchor for another user",
-        )
-            .into_response();
-    }
+    let user_id = claims.sub.as_str();
 
     let device_id = params
         .get("device_id")

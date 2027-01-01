@@ -357,14 +357,21 @@ The relay server provides an external monotonic sequence anchor to complement lo
 
 #### Endpoints
 
+**POST `/v1/storage/device-link`** — Register an anchor device for the identity
+- Auth: Required (JWT Bearer token)
+- Body: `{"device_id": <u64>, "signature_hex": "<hex>"}`
+- Signature: Ed25519 by the account identity key over `SibnaStorageAnchorDevice_v1\x00 || identity_pub(32) || device_id(u64 LE)`; verified against the JWT subject. Idempotent.
+- Response: `200 OK` on success, `401` on invalid signature
+
 **POST `/v1/storage/anchor`** — Push latest sequence number
 - Auth: Required (JWT Bearer token)
 - Body: `{"user_id": "<identity_key_hex>", "device_id": <u64>, "sequence_number": <u64>}`
-- Response: `200 OK` on success
-- Server stores the highest sequence number per (user_id, device_id)
+- The device MUST be registered via `/v1/storage/device-link` (else `403`).
+- **Monotonicity is enforced atomically** (compare-and-set-max in one write transaction): a higher sequence is stored (`200`), an equal sequence is an idempotent retry (`200`), a lower sequence is rejected (`409`) and never lowers the anchor.
+- Response: `200 OK` on acceptance
 
 **GET `/v1/storage/anchor?device_id=<u64>`** — Fetch latest anchored sequence
-- Auth: Required (JWT Bearer token)
+- Auth: Required (JWT Bearer token). The identity is taken from the JWT subject — the route has **no** user_id path parameter.
 - Query: `device_id` (u64, default 0)
 - Response: `200 OK` with `{"sequence_number": <u64>}` or `{"sequence_number": null}` if none
 

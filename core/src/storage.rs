@@ -137,6 +137,13 @@ impl SecureStorage {
         anchor: Option<&dyn ExternalAnchor>,
     ) -> ProtocolResult<()> {
         let _lock_file = Self::_acquire_lock(path)?;
+        // Fail closed: an explicitly configured anchor that reports itself
+        // unavailable must not silently degrade to unanchored saves.
+        if let Some(a) = anchor {
+            if !a.is_available() {
+                return Err(ProtocolError::StorageError);
+            }
+        }
         use crate::crypto::CryptoHandler;
         use std::io::Write;
 
@@ -239,14 +246,11 @@ impl SecureStorage {
         // Push to the external anchor LAST, and fail the save if the push
         // fails (fail-safe): a save that was not anchored must not be
         // reported as successful, otherwise a later rollback could go
-        // undetected by the anchor.
+        // undetected by the anchor. (Availability was enforced above.)
         if let Some(anchor) = anchor {
-            if anchor.is_available() {
-                // Derive u64 device_id from first 8 bytes of [u8;16]
-                let device_id_u64 =
-                    u64::from_le_bytes(device_id[..8].try_into().unwrap_or([0u8; 8]));
-                anchor.push_anchor(device_id_u64, payload.sequence_number)?;
-            }
+            // Derive u64 device_id from first 8 bytes of [u8;16]
+            let device_id_u64 = u64::from_le_bytes(device_id[..8].try_into().unwrap_or([0u8; 8]));
+            anchor.push_anchor(device_id_u64, payload.sequence_number)?;
         }
 
         // Lock released on return by `LockGuard::drop`.
@@ -417,10 +421,15 @@ impl SecureStorage {
             return Err(ProtocolError::StorageError); // Rollback via counter
         }
 
-        // External anchor (fail closed when configured): a fetch error or a
-        // payload older than the anchored sequence both refuse the load.
+        // External anchor (fail closed when configured): an unavailable
+        // anchor, a fetch error, or a payload older than the anchored
+        // sequence all refuse the load. Previously an unavailable anchor
+        // silently skipped verification.
         if let Some(anchor) = anchor {
-            if anchor.is_available() {
+            if !anchor.is_available() {
+                return Err(ProtocolError::StorageError);
+            }
+            {
                 let device_id_u64 =
                     u64::from_le_bytes(payload.device_id[..8].try_into().unwrap_or([0u8; 8]));
                 if let Some(anchored_seq) = anchor.fetch_anchor(device_id_u64)? {

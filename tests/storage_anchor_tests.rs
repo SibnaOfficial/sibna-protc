@@ -430,6 +430,26 @@ fn test_securecontext_save_load_uses_anchor() {
     assert_eq!(anchor.get_fetched(), 1);
 }
 
+/// Anchor that reports itself unavailable: configured-but-unavailable
+/// must fail closed on both save and load (previously skipped silently).
+struct UnavailableAnchor;
+
+impl ExternalAnchor for UnavailableAnchor {
+    fn fetch_anchor(&self, _device_id: u64) -> sibna_core::ProtocolResult<Option<u64>> {
+        Ok(None)
+    }
+    fn push_anchor(
+        &self,
+        _device_id: u64,
+        _sequence_number: u64,
+    ) -> sibna_core::ProtocolResult<()> {
+        Ok(())
+    }
+    fn is_available(&self) -> bool {
+        false
+    }
+}
+
 /// Anchor whose fetch/push always fail (fail-closed behaviour checks).
 struct FailingAnchor;
 
@@ -516,6 +536,31 @@ fn test_tampered_counter_mac_rejected() {
     bytes[39] ^= 0xFF;
     std::fs::write(&counter_path, &bytes).unwrap();
     assert!(SecureStorage::load_context(&path, &k, None).is_err());
+}
+
+#[test]
+fn test_unavailable_anchor_fails_closed() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    let (k, salt, ks, sm, gm, dev) = fresh_parts();
+
+    // Save with an explicitly configured but unavailable anchor must fail.
+    let result = SecureStorage::save_context(
+        &path,
+        &k,
+        &salt,
+        &ks,
+        &sm,
+        &gm,
+        1,
+        dev,
+        Some(&UnavailableAnchor),
+    );
+    assert!(result.is_err(), "unavailable anchor must fail the save");
+
+    // Unanchored save works; load with the unavailable anchor must refuse.
+    save_seq(&path, &k, &salt, &ks, &sm, &gm, 1, dev);
+    assert!(SecureStorage::load_context(&path, &k, Some(&UnavailableAnchor)).is_err());
 }
 
 #[test]

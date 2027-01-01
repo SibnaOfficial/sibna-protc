@@ -47,6 +47,10 @@ from .errors import AuthError, CryptoError, NetworkError, SibnaError, Validation
 # challenge, so signatures cannot be transplanted across contexts.
 AUTH_CHALLENGE_DOMAIN = b"SibnaAuthChallenge_v1\x00"
 
+# Domain separator for storage-anchor device registration signatures:
+# the identity key signs this prefix + identity_pub(32) + device_id(u64 LE).
+STORAGE_ANCHOR_DEVICE_DOMAIN = b"SibnaStorageAnchorDevice_v1\x00"
+
 
 class Identity:
     """Ed25519 identity keypair used for authentication and message signing."""
@@ -215,11 +219,38 @@ class SibnaClient:
 
     # ── Storage Anchor (External Monotonic Counter) ──────────────────
 
+    def register_storage_device(self, device_id: int) -> None:
+        """Register a storage-anchor device for this identity.
+
+        Signs the domain-separated device binding with the identity key;
+        the server verifies it against the JWT subject. Idempotent.
+        """
+        if not self.identity:
+            raise AuthError("No identity loaded — cannot register storage device")
+        payload = (
+            STORAGE_ANCHOR_DEVICE_DOMAIN
+            + self.identity.public_key_bytes
+            + device_id.to_bytes(8, "little")
+        )
+        r = self._session.post(
+            f"{self.server}/v1/storage/device-link",
+            json={
+                "device_id": device_id,
+                "signature_hex": self.identity.sign_hex(payload),
+            },
+            headers=self._auth_headers(),
+            timeout=self.timeout,
+        )
+        self._check_response(r, "storage/device-link")
+
     def push_storage_anchor(self, device_id: int, sequence_number: int) -> None:
         """Push the latest storage sequence number to the server anchor.
 
         This provides an external freshness anchor for rollback protection.
-        Must be called after every successful local storage save.
+        Must be called after every successful local storage save. The
+        server enforces monotonicity (lower values are rejected with 409)
+        and requires the device to be registered (done automatically here
+        via an identity-signed device link).
 
         Args:
             device_id: Device ID (u64)
@@ -227,6 +258,7 @@ class SibnaClient:
         """
         if not self.identity:
             raise AuthError("No identity loaded — cannot push storage anchor")
+        self.register_storage_device(device_id)
         r = self._session.post(
             f"{self.server}/v1/storage/anchor",
             json={
@@ -282,6 +314,27 @@ class SibnaClient:
             f"{self.server}/v1/messages/send",
             json=body,
             headers=headers,
+            timeout=self.timeout,
+        )
+        self._check_response(r, "messages/send")
+        return r.status_code
+
+    def send_dummy(self, recipient_id: Optional[str] = None) -> int:
+        """Send a cover-traffic dummy envelope via REST.
+
+        Mirrors `AsyncSibnaClient.send_dummy`: empty payload, signed
+        envelope, `is_dummy: true`. If `recipient_id` is None a random
+        32-byte recipient ID is generated.
+        """
+        if not self.identity:
+            raise AuthError("No identity loaded — cannot sign envelope")
+        dummy_recipient = recipient_id or os.urandom(32).hex()
+        body = make_signed_envelope(self.identity, dummy_recipient, "", compressed=False)
+        body["is_dummy"] = True
+        r = self._session.post(
+            f"{self.server}/v1/messages/send",
+            json=body,
+            headers=self._auth_headers(),
             timeout=self.timeout,
         )
         self._check_response(r, "messages/send")
@@ -462,11 +515,47 @@ class AsyncSibnaClient:
                     elif msg.type == aiohttp.WSMsgType.ERROR:
                         raise NetworkError(f"WebSocket error: {ws.exception()}")
 
+    async def register_storage_device(self, device_id: int) -> None:
+        """Register a storage-anchor device for this identity (idempotent).
+
+        Signs the domain-separated device binding with the identity key;
+        the server verifies it against the JWT subject.
+        """
+        if not self.jwt_token:
+            raise AuthError("Must authenticate first")
+        if not self.identity:
+            raise AuthError("No identity loaded")
+
+        import aiohttp
+
+        payload = (
+            STORAGE_ANCHOR_DEVICE_DOMAIN
+            + self.identity.public_key_bytes
+            + device_id.to_bytes(8, "little")
+        )
+        ssl_ctx = self._make_ssl_context() if self.server.startswith("https://") else None
+        connector = aiohttp.TCPConnector(ssl=ssl_ctx) if ssl_ctx else None
+        async with aiohttp.ClientSession(connector=connector) as session:
+            async with session.post(
+                f"{self.server}/v1/storage/device-link",
+                json={
+                    "device_id": device_id,
+                    "signature_hex": self.identity.sign_hex(payload),
+                },
+                headers={"Authorization": f"Bearer {self.jwt_token}"},
+            ) as r:
+                if r.status == 401:
+                    raise AuthError("Unauthorized")
+                if r.status >= 400:
+                    raise NetworkError(f"Register device failed: {r.status}")
+
     async def push_storage_anchor(self, device_id: int, sequence_number: int) -> None:
         """Push the latest storage sequence number to the server anchor.
 
         This provides an external freshness anchor for rollback protection.
-        Must be called after every successful local storage save.
+        Must be called after every successful local storage save. The
+        server enforces monotonicity (lower values are rejected) and
+        requires the device to be registered (done automatically here).
 
         Args:
             device_id: Device ID (u64)
@@ -476,6 +565,8 @@ class AsyncSibnaClient:
             raise AuthError("Must authenticate first")
         if not self.identity:
             raise AuthError("No identity loaded")
+
+        await self.register_storage_device(device_id)
 
         import aiohttp
 

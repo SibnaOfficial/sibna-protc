@@ -5,7 +5,7 @@
 //! Each mutation opens its own write-transaction and commits immediately,
 //! so no external flush is required on shutdown.
 
-use redb::{Database, TableDefinition};
+use redb::{Database, ReadableTable, TableDefinition};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -18,6 +18,7 @@ const T_DEDUP: TableDefinition<&[u8], &[u8]> = TableDefinition::new("dedup");
 const T_QUEUE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("queue");
 const T_CHALLENGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("challenges");
 const T_STORAGE_COUNTER: TableDefinition<&[u8], &[u8]> = TableDefinition::new("storage_counter");
+const T_DEVICE_LINKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("device_links");
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TableKind {
@@ -26,6 +27,7 @@ pub(crate) enum TableKind {
     Queue,
     Challenges,
     StorageCounter,
+    DeviceLinks,
 }
 
 // ---------------------------------------------------------------------------
@@ -46,7 +48,44 @@ impl RedbTree {
             TableKind::Queue => T_QUEUE,
             TableKind::Challenges => T_CHALLENGES,
             TableKind::StorageCounter => T_STORAGE_COUNTER,
+            TableKind::DeviceLinks => T_DEVICE_LINKS,
         }
+    }
+
+    /// Atomic monotonic compare-and-set for u64 counters stored as 8-byte LE.
+    ///
+    /// In a single write transaction: accepts and stores `new_val` when no
+    /// value exists or `new_val >= current` (equal is an idempotent retry);
+    /// rejects (returns `Ok(false)`) when `new_val < current`. A malformed
+    /// existing value (length != 8) is also rejected. This is what makes
+    /// the storage anchor monotonic: no authenticated request can ever
+    /// lower the anchored sequence.
+    pub fn cas_max_u64(
+        &self,
+        key: impl AsRef<[u8]>,
+        new_val: u64,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let write_txn = self.db.begin_write()?;
+        let accepted = {
+            let mut table = write_txn.open_table(self.table_def())?;
+            let current: Option<Vec<u8>> =
+                table.get(key.as_ref())?.map(|guard| guard.value().to_vec());
+            let accept = match current {
+                None => true,
+                Some(bytes) if bytes.len() == 8 => {
+                    new_val >= u64::from_le_bytes(bytes.try_into().unwrap_or([0u8; 8]))
+                }
+                Some(_) => false,
+            };
+            if accept {
+                table.insert(key.as_ref(), new_val.to_le_bytes().as_ref())?;
+            }
+            accept
+        };
+        if accepted {
+            write_txn.commit()?;
+        }
+        Ok(accepted)
     }
 
     /// Insert or overwrite a key-value pair.
@@ -159,6 +198,7 @@ pub struct DbState {
     pub tree_queue: RedbTree,
     pub tree_challenges: RedbTree,
     pub tree_storage_counter: RedbTree,
+    pub tree_device_links: RedbTree,
 }
 
 /// Open (or create) the redb database at `path` and ensure all four tables
@@ -176,6 +216,7 @@ pub(crate) fn open_db(
         write_txn.open_table(T_QUEUE).ok();
         write_txn.open_table(T_CHALLENGES).ok();
         write_txn.open_table(T_STORAGE_COUNTER).ok();
+        write_txn.open_table(T_DEVICE_LINKS).ok();
         write_txn.commit()?;
     }
 
@@ -191,5 +232,6 @@ pub(crate) fn open_db(
         tree_queue: make(TableKind::Queue),
         tree_challenges: make(TableKind::Challenges),
         tree_storage_counter: make(TableKind::StorageCounter),
+        tree_device_links: make(TableKind::DeviceLinks),
     })
 }

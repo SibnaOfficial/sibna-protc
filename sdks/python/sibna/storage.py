@@ -95,6 +95,49 @@ def hkdf_storage(ikm: bytes, salt: bytes, info: bytes, length: int) -> bytes:
     return _hkdf(ikm, salt, info, length)
 
 
+def _anchor_device_u64(device_id: bytes) -> int:
+    return int.from_bytes(device_id[:8], "little")
+
+
+def _anchor_call(fn, *args):
+    import inspect
+
+    result = fn(*args)
+    if inspect.isawaitable(result):
+        close = getattr(result, "close", None)
+        if callable(close):
+            close()
+        raise StorageError(
+            "async anchor clients are not supported by sync SecureStorage; "
+            "fetch via the async client and compare explicitly"
+        )
+    return result
+
+
+def _anchor_push(anchor, device_id: int, sequence_number: int) -> None:
+    fn = getattr(anchor, "push_anchor", None) or getattr(anchor, "push_storage_anchor", None)
+    if fn is None or not callable(fn):
+        raise ValidationError("anchor must provide push_anchor(device_id, sequence_number)")
+    try:
+        _anchor_call(fn, device_id, sequence_number)
+    except StorageError:
+        raise
+    except Exception as exc:
+        raise StorageError("anchor push failed — save aborted (fail-safe)") from exc
+
+
+def _anchor_fetch(anchor, device_id: int):
+    fn = getattr(anchor, "fetch_anchor", None) or getattr(anchor, "fetch_storage_anchor", None)
+    if fn is None or not callable(fn):
+        raise ValidationError("anchor must provide fetch_anchor(device_id)")
+    try:
+        return _anchor_call(fn, device_id)
+    except StorageError:
+        raise
+    except Exception as exc:
+        raise StorageError("anchor fetch failed — refusing to load (fail-closed)") from exc
+
+
 class SecureStorage:
     """Encrypted, rollback-protected storage for protocol state."""
 
@@ -112,6 +155,7 @@ class SecureStorage:
         salt: Optional[bytes] = None,
         sequence_number: Optional[int] = None,
         device_id: Optional[bytes] = None,
+        anchor: Any = None,
     ) -> bytes:
         """Serialize, encrypt, and atomically write the payload.
 
@@ -121,6 +165,13 @@ class SecureStorage:
         rollback signal inside the blob/manifest pair, and defaulting it
         to 0 made the monotonicity check vacuous. Callers must maintain
         a strictly increasing counter per storage file.
+
+        ``anchor`` (optional): an object with
+        ``push_anchor(device_id_u64, sequence_number)`` (e.g. a
+        `SibnaClient`, whose `push_storage_anchor` is used). When given,
+        the sequence is pushed to the external anchor after the local
+        counter write; a push failure aborts the save (fail-safe).
+        `device_id` (16 bytes) is then required to key the anchor.
         """
         if sequence_number is None:
             raise ValidationError("sequence_number is required for rollback-protected storage")
@@ -202,12 +253,20 @@ class SecureStorage:
         except OSError as exc:
             raise StorageError("Failed to persist storage sequence anchor") from exc
 
+        if anchor is not None:
+            if device_id is None:
+                raise ValidationError("device_id is required when a storage anchor is configured")
+            _anchor_push(anchor, _anchor_device_u64(device_id), seq)
+
         return salt
 
     # ── Load ─────────────────────────────────────────────────────────
 
     def load(
-        self, path: str, expected_device_id: Optional[bytes] = None
+        self,
+        path: str,
+        expected_device_id: Optional[bytes] = None,
+        anchor: Any = None,
     ) -> Tuple[Dict[str, Any], bytes]:
         """Load, verify, and decrypt the payload.
 
@@ -334,6 +393,26 @@ class SecureStorage:
             raise StorageError(
                 "Rollback detected: sequence did not advance beyond anchored counter"
             )
+
+        # External anchor (fail closed when configured): fetch errors
+        # refuse the load; a payload behind the anchored sequence is a
+        # rollback. The anchor is duck-typed (push_anchor/fetch_anchor or
+        # the SibnaClient push_storage_anchor/fetch_storage_anchor names);
+        # async clients must be queried by the caller explicitly.
+        if anchor is not None:
+            dev_bytes: Optional[bytes] = expected_device_id
+            if dev_bytes is None and payload.get("device_id"):
+                try:
+                    dev_bytes = bytes.fromhex(payload["device_id"])
+                except (ValueError, TypeError):
+                    dev_bytes = None
+            if dev_bytes is None or len(dev_bytes) < 8:
+                raise StorageError(
+                    "cannot determine device_id for anchor verification — refusing to load"
+                )
+            fetched = _anchor_fetch(anchor, _anchor_device_u64(dev_bytes))
+            if fetched is not None and payload["sequence_number"] < fetched:
+                raise StorageError("Rollback detected: sequence behind server anchor")
 
         return payload, salt
 

@@ -81,7 +81,10 @@ deterministic test-only (`SHA256(name)`) — **not production identities**.
    purely local scheme can prevent this. Deleting/rewinding/forging the
    counter alone IS detected (authenticated, mandatory counter). With a
    server anchor configured, loads fail closed on anchor errors and
-   replayed triples are detected. See Fixed §5 below.
+   replayed triples are detected. The server anchor now enforces
+   monotonicity atomically, requires identity-signed device registration,
+   and its GET route correctly derives identity from the JWT subject
+   (verified by a real HTTP test). See Fixed §5 below.
 3. **`tests/attack_tests.rs`** (sibna-tests): heavy suite; run it explicitly
    with a fresh server build: `cargo test -p sibna-tests --test attack_tests`.
    Fuzzing/MIRI/Kani/offensive jobs in CI run only on schedule/dispatch,
@@ -146,7 +149,19 @@ deterministic test-only (`SHA256(name)`) — **not production identities**.
      instead of bricking the store; the reverse direction is rejected.
    - **External anchor fails closed**: fetch errors refuse the load; push
      errors fail the save (previously both were silently ignored).
-   - Verified: Rust storage-anchor tests (11), Python storage tests (7).
+     A configured-but-unavailable anchor also fails closed (Rust), and
+     Python `SecureStorage` accepts an optional duck-typed anchor
+     (sync clients; async users fetch/compare via the async client).
+   - **Server anchor correctness**: GET derives identity from the JWT
+     subject (the old handler required a nonexistent `user_id` path
+     param and always failed); push is atomic compare-and-set-max
+     (409 on regression, equal = idempotent) and requires an
+     identity-signed device registration (`/v1/storage/device-link`).
+     Python clients auto-register on push. OpenSSL is gone from the
+     server graph entirely (rustls everywhere).
+   - Verified: Rust storage-anchor tests (12), Python storage tests (11),
+     real-HTTP anchor tests (`test_storage_anchor_http.py`: GET, monotonic
+     push/reject/idempotent, unregistered-device rejection).
 
 ### 6. FFI Safety — **HARDENED**
    - All exports `unsafe extern "C"`

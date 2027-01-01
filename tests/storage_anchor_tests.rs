@@ -678,3 +678,31 @@ fn test_crash_window_recovery_and_rollback_rejection() {
         .expect("crash-window recovery should accept the newer authentic blob");
     assert_eq!(payload.sequence_number, 6);
 }
+
+#[test]
+fn test_crash_between_manifest_and_counter_renames_loads() {
+    // Crash after the manifest rename but before the counter rename:
+    // blob+manifest are the new consistent pair, counter is the old
+    // (validly MACed) value. Load must accept (payload is ahead of the
+    // counter), and the next save must work normally.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    let (k, salt, ks, sm, gm, dev) = fresh_parts();
+    let counter_path = path.with_extension("counter");
+
+    save_seq(&path, &k, &salt, &ks, &sm, &gm, 5, dev);
+    let counter5 = std::fs::read(&counter_path).unwrap();
+
+    save_seq(&path, &k, &salt, &ks, &sm, &gm, 6, dev);
+
+    // Roll the counter back to the seq=5 file (simulated crash window).
+    std::fs::write(&counter_path, &counter5).unwrap();
+    let (payload, _) = SecureStorage::load_context(&path, &k, None)
+        .expect("new blob+manifest with stale counter must load");
+    assert_eq!(payload.sequence_number, 6);
+
+    // Next save proceeds normally and rewrites a current counter.
+    save_seq(&path, &k, &salt, &ks, &sm, &gm, 7, dev);
+    let (payload, _) = SecureStorage::load_context(&path, &k, None).unwrap();
+    assert_eq!(payload.sequence_number, 7);
+}

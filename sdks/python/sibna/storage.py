@@ -169,8 +169,10 @@ class SecureStorage:
         ``anchor`` (optional): an object with
         ``push_anchor(device_id_u64, sequence_number)`` (e.g. a
         `SibnaClient`, whose `push_storage_anchor` is used). When given,
-        the sequence is pushed to the external anchor after the local
-        counter write; a push failure aborts the save (fail-safe).
+        all three files are staged as temp files first, the sequence is
+        pushed to the external anchor, and only then are the renames
+        committed — a push failure aborts the save with the previously
+        committed store fully intact (fail-safe).
         `device_id` (16 bytes) is then required to key the anchor.
         """
         if sequence_number is None:

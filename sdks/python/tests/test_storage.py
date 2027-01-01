@@ -115,6 +115,28 @@ def test_storage_crash_window_recovery():
         assert payload["sequence_number"] == 6
 
 
+def test_storage_crash_between_manifest_and_counter_loads():
+    # Crash after the manifest rename but before the counter rename:
+    # blob+manifest are the new pair, counter is the old (validly MACed)
+    # value. Load must accept, and the next save must work normally.
+    store = _make_storage()
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "store.bin")
+        store.save(path, {"v": 5}, sequence_number=5)
+        with open(path + ".counter", "rb") as f:
+            counter5 = f.read()
+        store.save(path, {"v": 6}, sequence_number=6)
+
+        with open(path + ".counter", "wb") as f:
+            f.write(counter5)
+        payload, _ = store.load(path)
+        assert payload["sequence_number"] == 6
+
+        store.save(path, {"v": 7}, sequence_number=7)
+        payload, _ = store.load(path)
+        assert payload["sequence_number"] == 7
+
+
 class _FakeAnchor:
     """In-memory anchor double: records pushes, serves fetches."""
 

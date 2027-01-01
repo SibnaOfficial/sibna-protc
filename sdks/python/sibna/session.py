@@ -31,6 +31,10 @@ class SessionConfig:
 
     max_skipped_messages: int = C.MAX_SKIPPED_MESSAGES
     max_chain_messages: int = C.MAX_CHAIN_MESSAGES
+    # Wire v4 mode: mandatory encrypted headers (spec §7). Default False
+    # keeps exact v3 behavior; v4 sessions must set this on BOTH peers
+    # (negotiated via BundleV4 features, enforced by the facade).
+    wire_v4: bool = False
 
 
 class Session:
@@ -119,6 +123,7 @@ class Session:
             local_dh_private=ephemeral.private_key_bytes,
             remote_dh_public=peer_bundle.signed_prekey,
             role_is_initiator=True,
+            header_encryption_v4=self.config.wire_v4,
         )
         self._established_at = time.time()
         self._peer_id = peer_bundle.identity_key
@@ -159,6 +164,7 @@ class Session:
             local_dh_private=signed_prekey.private_key_bytes,
             remote_dh_public=peer_ephemeral,
             role_is_initiator=False,
+            header_encryption_v4=self.config.wire_v4,
         )
         self._established_at = time.time()
         self._peer_id = peer_identity
@@ -173,13 +179,15 @@ class Session:
         local_dh_private: bytes,
         remote_dh_public: bytes,
         role_is_initiator: bool,
+        header_encryption_v4: bool = False,
     ) -> "Session":
-        s = cls()
+        s = cls(SessionConfig(wire_v4=header_encryption_v4))
         s._ratchet = DoubleRatchet.from_shared_secret(
             shared_secret=shared_secret,
             local_dh_private=local_dh_private,
             remote_dh_public=remote_dh_public,
             role_is_initiator=role_is_initiator,
+            header_encryption_v4=header_encryption_v4,
         )
         s._established_at = time.time()
         return s
@@ -245,6 +253,13 @@ class Session:
         }
         if include_private_dh and r.dh_local_private is not None:
             state["dh_local_private"] = r.dh_local_private.hex()
+        if r.header_encryption_v4:
+            state["wire_v4"] = True
+        if r.skipped_header_keys:
+            state["skipped_header_keys"] = [
+                [dh_pub.hex(), int(num), hk.hex()]
+                for (dh_pub, num), hk in r.skipped_header_keys.items()
+            ]
         return state
 
     @classmethod
@@ -263,6 +278,8 @@ class Session:
         s = cls(config=config)
         try:
             s._ratchet = cls._ratchet_from_dict(state)
+            # Negotiated profile in the state is authoritative for v4 mode.
+            s.config.wire_v4 = s._ratchet.header_encryption_v4
         except (KeyError, ValueError, TypeError) as exc:
             raise CryptoError("Invalid exported session state") from exc
         s._session_id = state.get("session_id", str(uuid.uuid4()))
@@ -303,6 +320,7 @@ class Session:
             sending_chain=_chain("sending_chain"),
             receiving_chain=_chain("receiving_chain"),
             dh_local_private=dh_local_private,  # only when explicitly exported opt-in
+            header_encryption_v4=bool(state.get("wire_v4", False)),
             dh_local_public=(
                 bytes.fromhex(state["dh_local_public"]) if state.get("dh_local_public") else None
             ),
@@ -321,6 +339,14 @@ class Session:
             if len(dh_pub) != C.KEY_LENGTH or len(mk) != C.KEY_LENGTH:
                 raise CryptoError("Invalid skipped key entry in session state")
             ratchet.skipped_keys[(dh_pub, int(num))] = mk
+        # Wire v4 skipped header keys (late old-chain arrivals, spec §7).
+        for entry in state.get("skipped_header_keys") or []:
+            dh_pub_hex, num, hk_hex = entry
+            dh_pub = bytes.fromhex(dh_pub_hex)
+            hk = bytes.fromhex(hk_hex)
+            if len(dh_pub) != C.KEY_LENGTH or len(hk) != C.KEY_LENGTH:
+                raise CryptoError("Invalid skipped header key entry in session state")
+            ratchet.skipped_header_keys[(dh_pub, int(num))] = hk
         return ratchet
 
     def __repr__(self) -> str:

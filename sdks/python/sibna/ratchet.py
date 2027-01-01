@@ -65,6 +65,7 @@ HANDSHAKE_OK_AD = b"OK"
 HANDSHAKE_OK_AD = b"OK"
 
 HEADER_SIZE = 56  # dh_public(32) || message_number(8) || prev_len(8) || timestamp(8)
+HEADER_V4_SIZE = 84  # dh_public(32) || nonce(12) || enc(24) || tag(16) — Wire v4 §7
 
 
 @dataclass
@@ -114,6 +115,7 @@ class DoubleRatchet:
         dh_remote_public: Optional[bytes] = None,
         previous_counter: int = 0,
         max_skip: int = C.MAX_SKIPPED_MESSAGES,
+        header_encryption_v4: bool = False,
     ):
         if len(root_key) != C.KEY_LENGTH:
             raise ValidationError("root_key must be 32 bytes")
@@ -125,7 +127,10 @@ class DoubleRatchet:
         self.dh_remote_public = dh_remote_public
         self.previous_counter = previous_counter
         self.max_skip = max_skip
+        self.header_encryption_v4 = header_encryption_v4
         self.skipped_keys: Dict[Tuple[bytes, int], bytes] = {}
+        # Wire v4: header keys for skipped messages (late old-chain arrivals)
+        self.skipped_header_keys: Dict[Tuple[bytes, int], bytes] = {}
         self.messages_sent = 0
         self.messages_received = 0
         self.created_at = time.time()
@@ -138,6 +143,7 @@ class DoubleRatchet:
         local_dh_private: bytes,
         remote_dh_public: bytes,
         role_is_initiator: bool,
+        header_encryption_v4: bool = False,
     ) -> "DoubleRatchet":
         """Create initial DoubleRatchet state from X3DH shared secret."""
         if len(shared_secret) != C.KEY_LENGTH:
@@ -172,6 +178,7 @@ class DoubleRatchet:
             dh_local_private=local_dh_private,
             dh_local_public=local_pub,
             dh_remote_public=remote_dh_public,
+            header_encryption_v4=header_encryption_v4,
         )
 
     # ── Root key KDF ──────────────────────────────────────────────────
@@ -234,6 +241,13 @@ class DoubleRatchet:
             if self.dh_remote_public is None:
                 raise CryptoError("No remote DH public key while storing skipped keys")
             self.skipped_keys[(self.dh_remote_public, self.receiving_chain.index)] = mk
+            # Wire v4: remember this index's header key too (late arrivals
+            # decrypt their header from the skipped cache, spec §7 step 2).
+            self.skipped_header_keys[(self.dh_remote_public, self.receiving_chain.index)] = (
+                self.receiving_chain.derive_header_key()
+            )
+            while len(self.skipped_header_keys) > self.max_skip:
+                self.skipped_header_keys.pop(next(iter(self.skipped_header_keys)))
             if len(self.skipped_keys) > self.max_skip:
                 oldest_key = next(iter(self.skipped_keys))
                 del self.skipped_keys[oldest_key]
@@ -259,8 +273,10 @@ class DoubleRatchet:
             dh_remote_public=self.dh_remote_public,
             previous_counter=self.previous_counter,
             max_skip=self.max_skip,
+            header_encryption_v4=self.header_encryption_v4,
         )
         clone.skipped_keys = dict(self.skipped_keys)
+        clone.skipped_header_keys = dict(self.skipped_header_keys)
         clone.messages_sent = self.messages_sent
         clone.messages_received = self.messages_received
         clone.created_at = self.created_at
@@ -298,6 +314,10 @@ class DoubleRatchet:
             self.sending_chain = ChainKey(key=sending_chain_key)
 
         msg_num = self.sending_chain.index
+        # Wire v4: header key from the chain key BEFORE advancing (spec §7).
+        v4_header_key = (
+            self.sending_chain.derive_header_key() if self.header_encryption_v4 else None
+        )
         result = self.sending_chain.next_message_key()
         if result is None:
             raise CryptoError("Chain exhausted")
@@ -333,11 +353,140 @@ class DoubleRatchet:
         frame = frame_header + ct_and_tag
 
         self.last_activity = time.time()
+        if self.header_encryption_v4:
+            assert v4_header_key is not None
+            enc_rest = chacha20_poly1305_encrypt(
+                v4_header_key, header[32:56], b"", random_bytes(C.NONCE_LENGTH)
+            )  # nonce(12) || ct(24) || tag(16)
+            return header[:32] + enc_rest + frame
         return header + frame
 
     # ── Decrypt ───────────────────────────────────────────────────────
 
+    @staticmethod
+    def _try_header_v4(enc_header: bytes, header_key: bytes):
+        """Try opening a v4 encrypted header (52B: nonce||ct||tag).
+        Returns (msg_num, prev_len, ts) or None on AEAD failure."""
+        try:
+            pt = chacha20_poly1305_decrypt(header_key, enc_header, b"")
+        except Exception:
+            return None
+        if len(pt) != 24:
+            return None
+        return (
+            struct.unpack("<Q", pt[0:8])[0],
+            struct.unpack("<Q", pt[8:16])[0],
+            struct.unpack("<Q", pt[16:24])[0],
+        )
+
+    def _ratchet_decrypt_v4(self, ciphertext: bytes, associated_data: bytes) -> bytes:
+        """Wire v4 decrypt (WIRE_V4_SPECIFICATION §7): dh_pub plaintext,
+        remaining header fields encrypted under HMAC(chain_key, 0x03) with
+        sequential trial derivation on a transactional clone."""
+        if len(ciphertext) > C.MAX_MESSAGE_SIZE + HEADER_V4_SIZE + 52:
+            raise CryptoError("Ciphertext too large")
+        if len(ciphertext) < HEADER_V4_SIZE + 52:
+            raise CryptoError("Ciphertext too short")
+        remote_dh_pub = ciphertext[:32]
+        enc_header = ciphertext[32:HEADER_V4_SIZE]
+        frame = ciphertext[HEADER_V4_SIZE:]
+
+        candidate = self._clone_for_decrypt()
+        mk: Optional[bytes] = None
+        header_fields = None
+
+        # 1) Late arrival on an old chain: header key from skipped cache.
+        for (dh_k, num_k), hk in list(candidate.skipped_header_keys.items()):
+            if dh_k != remote_dh_pub:
+                continue
+            fields = self._try_header_v4(enc_header, hk)
+            if fields is not None and fields[0] == num_k:
+                got_mk = candidate.skipped_keys.pop((dh_k, num_k), None)
+                if got_mk is not None:
+                    candidate.skipped_header_keys.pop((dh_k, num_k), None)
+                    mk = got_mk
+                    header_fields = fields
+                    break
+
+        if mk is None:
+            # 2) DH rotation first (dh_pub is plaintext by design), storing
+            # all remaining old-chain keys since prev_len is inside the
+            # encrypted header and cannot be read before the step.
+            if remote_dh_pub != candidate.dh_remote_public:
+                if candidate.dh_remote_public is not None and candidate.receiving_chain is not None:
+                    candidate._skip_message_keys(candidate.receiving_chain.max_messages)
+                candidate.dh_remote_public = remote_dh_pub
+                candidate._dh_ratchet_step()
+            # 3) Trial-walk the receiving chain for the header key.
+            if candidate.receiving_chain is None:
+                raise CryptoError("No receiving chain")
+            cur = candidate.receiving_chain
+            walked: list[tuple[int, bytes, bytes]] = []
+            found = None
+            for _ in range(candidate.max_skip + 1):
+                hk = cur.derive_header_key()
+                fields = self._try_header_v4(enc_header, hk)
+                if fields is not None and fields[0] == cur.index:
+                    found = (cur, fields)
+                    break
+                res = cur.next_message_key()
+                if res is None:
+                    break
+                mk_i, cur_next = res
+                walked.append((cur.index, mk_i, hk))
+                cur = cur_next
+            if found is None:
+                raise CryptoError("Decryption failed (v4 header trial exhausted)")
+            cur_at, header_fields = found
+            for idx_i, mk_i, hk_i in walked:
+                candidate.skipped_keys[(remote_dh_pub, idx_i)] = mk_i
+                candidate.skipped_header_keys[(remote_dh_pub, idx_i)] = hk_i
+            res = cur_at.next_message_key()
+            if res is None:
+                raise CryptoError("Receiving chain exhausted")
+            mk, next_ck = res
+            candidate.receiving_chain = next_ck
+
+        assert header_fields is not None and mk is not None
+        msg_num, prev_len, ts = header_fields
+        self.validate_message_number(msg_num)
+        self._validate_timestamp(ts)
+
+        header_bytes = (
+            remote_dh_pub
+            + struct.pack("<Q", msg_num)
+            + struct.pack("<Q", prev_len)
+            + struct.pack("<Q", ts)
+        )
+        frame_header = frame[:24]
+        nonce = frame[24 : 24 + C.NONCE_LENGTH]
+        ct_and_tag = frame[24 + C.NONCE_LENGTH :]
+        full_ad = associated_data + header_bytes + frame_header
+        try:
+            plaintext = chacha20_poly1305_decrypt(mk, nonce + ct_and_tag, full_ad)
+        except Exception as exc:
+            raise CryptoError("Decryption failed") from exc
+
+        candidate.messages_received += 1
+        candidate.last_activity = time.time()
+        self.root_key = candidate.root_key
+        self.sending_chain = candidate.sending_chain
+        self.receiving_chain = candidate.receiving_chain
+        self.dh_local_private = candidate.dh_local_private
+        self.dh_local_public = candidate.dh_local_public
+        self.dh_remote_public = candidate.dh_remote_public
+        self.previous_counter = candidate.previous_counter
+        self.skipped_keys = candidate.skipped_keys
+        self.skipped_header_keys = candidate.skipped_header_keys
+        self.messages_received = candidate.messages_received
+        self.last_activity = candidate.last_activity
+        return plaintext
+
     def ratchet_decrypt(self, ciphertext: bytes, associated_data: bytes = b"") -> bytes:
+        if self.header_encryption_v4:
+            if len(associated_data) > C.MAX_AD_LEN:
+                raise ValidationError("Associated data too long")
+            return self._ratchet_decrypt_v4(ciphertext, associated_data)
         if len(associated_data) > C.MAX_AD_LEN:
             raise ValidationError("Associated data too long")
         # Size cap BEFORE any parsing/DH work (audit F-08/F-13): header +

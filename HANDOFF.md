@@ -1,5 +1,11 @@
 # HANDOFF — Sibna Protocol v3.0.2 (read this first)
 
+> **Frozen audit candidate:** tag `audit-candidate-2027-01-01` →
+> `5d4a7350d1124dec6c7bb1b9874adb996d98745a`. See `AUDIT_PACKAGE.md` for the
+> audit snapshot identification, scope, reproduction commands, and declared
+> limitations. Do not add features to the tagged snapshot during audit;
+> fixes belong on a separate branch.
+
 Last updated: 2026-12-30. This file is the single source of truth for
 continuing work. The full audit history is in `SECURITY_AUDIT_REPORT.md`;
 the normative behavior is in `PROTOCOL_SPECIFICATION.md`.

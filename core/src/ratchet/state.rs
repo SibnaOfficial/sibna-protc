@@ -50,6 +50,11 @@ pub struct DoubleRatchetState {
     #[serde(with = "skipped_keys_serde")]
     pub skipped_message_keys: HashMap<([u8; 32], u64), [u8; 32]>,
 
+    /// Wire v4: header keys for skipped messages (late old-chain arrivals
+    /// open their encrypted header from this cache, spec section 7).
+    #[serde(with = "skipped_keys_serde", default)]
+    pub skipped_header_keys: HashMap<([u8; 32], u64), [u8; 32]>,
+
     /// Maximum number of skipped messages to store
     #[serde(skip)]
     pub max_skip: usize,
@@ -90,6 +95,7 @@ impl DoubleRatchetState {
             dh_remote: None,
             dh_remote_bytes: None,
             skipped_message_keys: HashMap::new(),
+            skipped_header_keys: HashMap::new(),
             max_skip: 2000,
             previous_counter: 0,
             created_at: now,
@@ -144,6 +150,28 @@ impl DoubleRatchetState {
         true
     }
 
+    /// Add a skipped key together with its Wire v4 header key.
+    /// Evicts the oldest entry (both maps) when at capacity.
+    pub fn add_skipped_key_with_header(
+        &mut self,
+        pub_key: [u8; 32],
+        msg_num: u64,
+        key: [u8; 32],
+        header_key: [u8; 32],
+    ) {
+        while self.skipped_message_keys.len() >= self.max_skip {
+            if let Some(oldest) = self.skipped_message_keys.keys().next().cloned() {
+                self.skipped_message_keys.remove(&oldest);
+                self.skipped_header_keys.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.skipped_message_keys.insert((pub_key, msg_num), key);
+        self.skipped_header_keys
+            .insert((pub_key, msg_num), header_key);
+    }
+
     /// Get a skipped message key
     pub fn get_skipped_key(&self, pub_key: &[u8; 32], msg_num: u64) -> Option<&[u8; 32]> {
         self.skipped_message_keys.get(&(*pub_key, msg_num))
@@ -161,6 +189,10 @@ impl DoubleRatchetState {
             key.zeroize();
         }
         self.skipped_message_keys.clear();
+        for (_, key) in &mut self.skipped_header_keys {
+            key.zeroize();
+        }
+        self.skipped_header_keys.clear();
     }
 
     pub fn set_local_dh(&mut self, secret: StaticSecret) {
@@ -259,6 +291,7 @@ impl Clone for DoubleRatchetState {
             dh_remote: dh_remote_clone,
             dh_remote_bytes: self.dh_remote_bytes.clone(),
             skipped_message_keys: self.skipped_message_keys.clone(),
+            skipped_header_keys: self.skipped_header_keys.clone(),
             max_skip: self.max_skip,
             previous_counter: self.previous_counter,
             created_at: self.created_at,
@@ -285,6 +318,10 @@ impl Zeroize for DoubleRatchetState {
             key.zeroize();
         }
         self.skipped_message_keys.clear();
+        for (_, key) in &mut self.skipped_header_keys {
+            key.zeroize();
+        }
+        self.skipped_header_keys.clear();
         self.previous_counter = 0;
         self.messages_sent = 0;
         self.messages_received = 0;

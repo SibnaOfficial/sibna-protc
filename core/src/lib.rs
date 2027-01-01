@@ -201,6 +201,10 @@ pub struct Config {
     /// Enable header encryption for ratchet messages (v3.1)
     /// When enabled, the DH public key and message number are encrypted on the wire.
     pub enable_header_encryption: bool,
+    /// Wire v4 header encryption (mandatory in v4 sessions): DH public key
+    /// stays plaintext, counters/timestamp encrypted (spec section 7).
+    /// Independent of the v3.1 flag above; v4 takes precedence when both set.
+    pub enable_header_encryption_v4: bool,
 }
 
 impl Default for Config {
@@ -225,6 +229,7 @@ impl Default for Config {
             proxy_url: None,
             require_safety_numbers: true,
             enable_header_encryption: false,
+            enable_header_encryption_v4: false,
         }
     }
 }

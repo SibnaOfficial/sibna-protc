@@ -62,6 +62,7 @@ impl DoubleRatchetSession {
             dh_remote: None,
             dh_remote_bytes: None,
             skipped_message_keys: HashMap::new(),
+            skipped_header_keys: HashMap::new(),
             max_skip: config.max_skipped_messages,
             previous_counter: 0,
             created_at: now,
@@ -131,6 +132,7 @@ impl DoubleRatchetSession {
             dh_remote: Some(remote_dh),
             dh_remote_bytes: Some(remote_dh.as_bytes().to_vec()),
             skipped_message_keys: HashMap::new(),
+            skipped_header_keys: HashMap::new(),
             max_skip: config.max_skipped_messages,
             previous_counter: 0,
             created_at: now,
@@ -231,6 +233,13 @@ impl DoubleRatchetSession {
         state.touch();
         state.messages_sent += 1;
 
+        // Wire v4 (takes precedence): dh_pub plaintext + encrypted counters,
+        // valid also on rotation (receiver steps first, then trials, spec §7).
+        if self.config.enable_header_encryption_v4 {
+            let mut wire = crate::wire_v4::header_v4_encrypt(&message.header, &header_key)?;
+            wire.extend_from_slice(&message.ciphertext);
+            return Ok(wire);
+        }
         // v3.1: encrypt header before sending on wire (when enabled)
         // SECURITY: If we just rotated the DH key, the header MUST be plaintext
         // so the receiver can see the new dh_public and perform their own ratchet.
@@ -247,6 +256,11 @@ impl DoubleRatchetSession {
         }
 
         let mut state = self.state.write();
+
+        // Wire v4 path (mandatory header encryption, spec section 7).
+        if self.config.enable_header_encryption_v4 {
+            return self.decrypt_v4(message, associated_data, &mut state);
+        }
 
         // v3.1: Try to decrypt as encrypted header
         // First, we need to figure out which header key to use.
@@ -366,6 +380,144 @@ impl DoubleRatchetSession {
         }
 
         result
+    }
+
+    /// Store every remaining key of the current receiving chain (with its
+    /// Wire v4 header key) before a DH rotation. Bounded by the chain's
+    /// own max_messages; eviction handled by `add_skipped_key_with_header`.
+    fn skip_all_remaining_with_header(&self, state: &mut DoubleRatchetState) -> ProtocolResult<()> {
+        let dh_remote = state.dh_remote.ok_or(ProtocolError::InvalidState)?;
+        loop {
+            let (idx, hk, mk) = {
+                let chain = state
+                    .receiving_chain
+                    .as_mut()
+                    .ok_or(ProtocolError::InvalidState)?;
+                if chain.index() >= chain.max_messages {
+                    break;
+                }
+                let hk = chain
+                    .derive_header_key()
+                    .ok_or(ProtocolError::InvalidState)?;
+                let idx = chain.index();
+                let mk = chain
+                    .next_message_key()
+                    .ok_or(ProtocolError::InvalidState)?;
+                (idx, hk, mk)
+            };
+            state.add_skipped_key_with_header(*dh_remote.as_bytes(), idx, mk, hk);
+        }
+        Ok(())
+    }
+
+    /// Wire v4 decrypt: plaintext dh_pub, encrypted counters, sequential
+    /// header-key trial on a cloned state (spec section 7). Mirrors the
+    /// Python `DoubleRatchet._ratchet_decrypt_v4` exactly.
+    fn decrypt_v4(
+        &self,
+        message: &[u8],
+        associated_data: &[u8],
+        state: &mut DoubleRatchetState,
+    ) -> ProtocolResult<Vec<u8>> {
+        if message.len() < 84 + 29 {
+            return Err(ProtocolError::InvalidMessage);
+        }
+        let mut dh_pub = [0u8; 32];
+        dh_pub.copy_from_slice(&message[0..32]);
+        let frame = &message[84..];
+
+        let mut clone = state.clone();
+
+        // 1) Late arrival on an old chain via skipped header keys.
+        let trials: Vec<(([u8; 32], u64), [u8; 32])> = clone
+            .skipped_header_keys
+            .iter()
+            .filter(|((dh, _), _)| *dh == dh_pub)
+            .map(|(k, v)| (*k, *v))
+            .collect();
+        for ((dh_k, num_k), hk) in trials {
+            if let Ok(hdr) = crate::wire_v4::header_v4_decrypt(message, &hk) {
+                if hdr.message_number == num_k {
+                    if let Some(mk) = clone.skipped_message_keys.remove(&(dh_k, num_k)) {
+                        clone.skipped_header_keys.remove(&(dh_k, num_k));
+                        hdr.validate()?;
+                        let res = self.decrypt_with_key(
+                            &mk,
+                            frame,
+                            associated_data,
+                            &hdr,
+                            &mut clone,
+                            &(dh_k, num_k),
+                        );
+                        if res.is_ok() {
+                            clone.touch();
+                            *state = clone;
+                            state.messages_received += 1;
+                        }
+                        return res;
+                    }
+                }
+            }
+        }
+
+        // 2) DH rotation first (dh_pub is plaintext by design), storing all
+        // remaining old-chain keys (prev_len is inside the encrypted header).
+        let remote_dh = PublicKey::from(dh_pub);
+        let needs_ratchet = clone
+            .dh_remote
+            .as_ref()
+            .map(|p| !crate::crypto::constant_time_eq(p.as_bytes(), remote_dh.as_bytes()))
+            .unwrap_or(true);
+        if needs_ratchet {
+            if clone.receiving_chain.is_some() {
+                self.skip_all_remaining_with_header(&mut clone)?;
+            }
+            self.dh_ratchet(&mut clone, remote_dh)?;
+        }
+
+        // 3) Trial-walk the receiving chain for the header key.
+        let mut cur = clone
+            .receiving_chain
+            .clone()
+            .ok_or(ProtocolError::InvalidState)?;
+        let mut walked: Vec<(u64, [u8; 32], [u8; 32])> = Vec::new();
+        let mut found: Option<(ChainKey, RatchetHeader)> = None;
+        for _ in 0..=clone.max_skip {
+            let hk = cur.derive_header_key().ok_or(ProtocolError::InvalidState)?;
+            if let Ok(hdr) = crate::wire_v4::header_v4_decrypt(message, &hk) {
+                if hdr.message_number == cur.index() {
+                    found = Some((cur.clone(), hdr));
+                    break;
+                }
+            }
+            let idx = cur.index();
+            let mk_i = cur.next_message_key().ok_or(ProtocolError::InvalidState)?;
+            walked.push((idx, mk_i, hk));
+        }
+        let (mut cur_at, hdr) = found.ok_or(ProtocolError::DecryptionFailed)?;
+        hdr.validate()?;
+        for (idx, mk_i, hk_i) in walked {
+            clone.add_skipped_key_with_header(dh_pub, idx, mk_i, hk_i);
+        }
+        let mk = cur_at
+            .next_message_key()
+            .ok_or(ProtocolError::InvalidState)?;
+        clone.receiving_chain = Some(cur_at);
+
+        let res = self.decrypt_with_key(
+            &mk,
+            frame,
+            associated_data,
+            &hdr,
+            &mut clone,
+            &(dh_pub, hdr.message_number),
+        );
+        if res.is_ok() {
+            clone.touch();
+            *state = clone;
+            state.messages_received += 1;
+        }
+        res
     }
 
     fn decrypt_with_key(

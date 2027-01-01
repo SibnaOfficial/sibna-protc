@@ -197,13 +197,13 @@ impl BundleV4 {
             Ok(slice)
         };
         let arr32 = |d: &[u8], o: &mut usize| -> ProtocolResult<[u8; 32]> {
-            Ok(take(d, o, 32)?.try_into().map_err(|_| err_invalid())?)
+            take(d, o, 32)?.try_into().map_err(|_| err_invalid())
         };
         let arr64 = |d: &[u8], o: &mut usize| -> ProtocolResult<[u8; 64]> {
-            Ok(take(d, o, 64)?.try_into().map_err(|_| err_invalid())?)
+            take(d, o, 64)?.try_into().map_err(|_| err_invalid())
         };
         let arr16 = |d: &[u8], o: &mut usize| -> ProtocolResult<[u8; 16]> {
-            Ok(take(d, o, 16)?.try_into().map_err(|_| err_invalid())?)
+            take(d, o, 16)?.try_into().map_err(|_| err_invalid())
         };
         let u64le = |d: &[u8], o: &mut usize| -> ProtocolResult<u64> {
             Ok(u64::from_le_bytes(
@@ -573,10 +573,10 @@ impl From<&SealedSenderBox> for SealedSenderJson {
 impl SealedSenderJson {
     pub fn to_box(&self) -> ProtocolResult<SealedSenderBox> {
         let decode32 = |s: &str| -> ProtocolResult<[u8; 32]> {
-            Ok(hex::decode(s)
+            hex::decode(s)
                 .map_err(|_| err_invalid())?
                 .try_into()
-                .map_err(|_| err_invalid())?)
+                .map_err(|_| err_invalid())
         };
         let nonce: [u8; 12] = hex::decode(&self.nonce)
             .map_err(|_| err_invalid())?
@@ -600,6 +600,9 @@ pub struct EnvelopeV4 {
     pub kem_ct_hex: Option<String>,
     pub sealed_sender: SealedSenderJson,
     pub rate_token: String,
+    /// Negotiated feature mask (spec §2/§8); older senders may omit (0).
+    #[serde(default)]
+    pub profile: u8,
     #[serde(default)]
     pub ts: i64,
     #[serde(default)]
@@ -609,7 +612,7 @@ pub struct EnvelopeV4 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand_core::{OsRng, RngCore};
+    use rand_core::OsRng;
 
     fn signing_key_from_seed(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])

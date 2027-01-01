@@ -69,6 +69,7 @@ pub mod keystore;
 pub mod manager;
 pub mod media;
 pub mod metadata;
+pub mod ports;
 pub mod ratchet;
 pub mod rate_limit;
 pub mod safety;
@@ -104,6 +105,10 @@ pub use validation::{validate_key, validate_message, validate_session_id, Valida
 pub use manager::HybridRouter;
 #[cfg(feature = "p2p")]
 pub use p2p::{P2pConfig, P2pError, P2pNode, P2pResult};
+pub use ports::{
+    Clock, FixedClock, IdentityProvider, InMemoryStores, LoopbackTransport, PreKeyStore,
+    RandomSource, SessionStore, SystemClock, SystemRandom, Transport,
+};
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};

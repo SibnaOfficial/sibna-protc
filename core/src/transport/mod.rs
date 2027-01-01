@@ -13,11 +13,8 @@ pub mod relay;
 #[cfg(feature = "p2p")]
 pub use relay::RelayClient;
 
-/// Unified trait for secure transport layers (TLS, Noise, SOCKS5).
-/// Sibna manages transport-level security at this layer.
-pub trait SecureTransport: Send + Sync {
-    /// Send an encrypted Sibna packet over the secure transport.
-    fn send_packet(&self, data: &[u8]) -> crate::error::ProtocolResult<()>;
-    /// Receive a packet from the transport.
-    fn recv_packet(&self) -> crate::error::ProtocolResult<Vec<u8>>;
-}
+/// Compatibility alias: the canonical byte-frame transport trait now lives
+/// in [`crate::ports::Transport`] (Phase 1 / P-A) so it is available without
+/// the `p2p` feature and has real implementations (see `LoopbackTransport`).
+/// The former duplicate definition here was never used anywhere.
+pub use crate::ports::Transport as SecureTransport;

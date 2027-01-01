@@ -25,7 +25,14 @@ from .errors import NetworkError
 
 
 class InMemorySessionStore:
-    """RAM-only SessionStore. NOT persistent and NOT encrypted."""
+    """RAM-only SessionStore. NOT persistent and NOT encrypted.
+
+    ``is_encrypted`` is False (values sit in plaintext RAM); the facade
+    still permits secret-bearing exports here because RAM-only storage
+    never writes secrets to disk (see ``Sibna._secrets_allowed``).
+    """
+
+    is_encrypted = False
 
     def __init__(self) -> None:
         self._data: Dict[str, bytes] = {}

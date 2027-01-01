@@ -6,14 +6,23 @@
 //! design contracts) can substitute files, HSMs, in-memory fakes, or network
 //! transports without forking the cryptography.
 //!
-//! Scope notes (honest P-A limits):
+//! Scope notes (honest P-A limits, verified in the P-A final review):
 //! - Traits are synchronous and object-safe. Async/network transports adapt
 //!   at the edge (e.g. the Python `sibna.adapters.RelayTransport`); the
 //!   protocol/session cryptography itself never performs I/O.
-//! - `SecureContext` keeps its existing concrete stores for v3 compatibility;
-//!   it *implements* [`IdentityProvider`] so it can be injected as an identity
-//!   source today. Full store injection into `SecureContext` is tracked as
-//!   remaining P-A work when a concrete need (HSM signer) lands.
+//! - **Wiring status (per trait):** none of these traits is consumed inside
+//!   `SecureContext` yet — it still uses its concrete KeyStore/SessionManager
+//!   (v3 compatibility, no behavior change). `SecureContext` *implements*
+//!   [`IdentityProvider`] (usable by embedders/tests via trait objects);
+//!   [`SessionStore`]/[`PreKeyStore`] have real in-memory implementations
+//!   exercised by tests but are not injected into `SecureContext`;
+//!   [`RandomSource`]/[`Clock`] implementations exist but production paths
+//!   still use `SecureRandom`/`SystemTime` directly; [`Transport`] is
+//!   implemented by [`LoopbackTransport`] and tested, while the async
+//!   `RelayClient` deliberately does not implement the sync trait.
+//!   Treat these as extension points with implementations + tests, NOT as
+//!   internally wired abstractions. Wiring follows concrete need (HSM
+//!   signer, embedded profiles) per PHASE1_ARCHITECTURE §3.2.
 //! - [`Transport`] replaces the former `transport::SecureTransport` trait
 //!   (kept as a compatibility alias in `transport/mod.rs`). The old trait was
 //!   defined but never used anywhere (Phase 0 audit); `LoopbackTransport`

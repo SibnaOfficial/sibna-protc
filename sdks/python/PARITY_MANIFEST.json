@@ -1,0 +1,21 @@
+{
+  "pyproject.toml": "ed8f027ce5e83e620a0ef8fe5d1df8a32842c34f54a4cb9f9cb1fdd9701eb0ae",
+  "sibna/__init__.py": "f362d08d2935b42a5b079a57c9b5df942bd2956114df398f9441aada266fce35",
+  "sibna/adapters.py": "7e0f76748f65f1ba7cca9885138fab9c00b5fe77640ba55e2085d6f1b62fc37b",
+  "sibna/client.py": "8deaccd1fb91cfaa7530fe54df25ad972e74405ea5c3645be1582840ee7c1f02",
+  "sibna/constants.py": "307ddab5c2ef261904a228acd65f740a644ba03af1224f04199c7e3ddf5d95e9",
+  "sibna/crypto.py": "2b121970219b45429e43dc92c3a85da87f85fbfdc9aeabee470e39ffc6b7b697",
+  "sibna/envelope.py": "6e44256e4c5758813fe90569623e9fd0d0572d23502f2caddbb1f174066fcde1",
+  "sibna/errors.py": "b69ca94053aa322e409054f5db37b506d628fb57835898819f829da81a544d6d",
+  "sibna/facade.py": "c7c9a316aec818be9a6c06da44d81311ba12b97ae9aea8936bc6ff11f138ad5f",
+  "sibna/group.py": "042962195ca1bb271c08cd63a0bbaca21e31591a4b0d829acf963a4d1696863f",
+  "sibna/p2p.py": "cf18b2831d7dd0a64c54e089ebd1ec78bf01cab81a1a975f5afd5f71a4b554c2",
+  "sibna/padding.py": "e379c624c358739f6cf6e223d732d42c1098ec8f1c0ac042e06e1b492db0adab",
+  "sibna/protocols.py": "c57218f33c8b0258a2317b9725c987ca1d42538e10ad0800635deda89f312aae",
+  "sibna/py.typed": "2e08d1f6000aef541797d008c05ac36f4dbebfb36cbac5615788e6fcc5b300a7",
+  "sibna/ratchet.py": "8e2dfaa0e19306f6aadfa08798b39a10c5ec34c46f762b2c665cea3f4127eaa3",
+  "sibna/safety_number.py": "d103f75c2f372f5c3dcdf1283b495cb0cbe79405fa5074db40b8c778a171bd4b",
+  "sibna/session.py": "953bfe5c0cccc9e1562da4c93d669b5ed7dedd53871950e1b1d2c903479273e0",
+  "sibna/storage.py": "2d907713f5efa8c05d53e7a7c8d30bc0a7e7b8f6f83db96bbf3623dd600cebda",
+  "sibna/x3dh.py": "2a711ccbea0b68998331c4588bcd8e6d9e88984619ef5561e70f623b4b2016d1"
+}

@@ -62,7 +62,16 @@ class SessionStore(Protocol):
     They contain session key material: production implementations MUST
     encrypt at rest (e.g. backed by ``SecureStorage``) — the in-memory
     implementation in ``sibna.adapters`` is for tests/ephemeral use only.
+
+    Implementations MUST declare ``is_encrypted`` truthfully: the facade
+    persists private scalars (ratchet DH private key, ML-KEM secret)
+    ONLY through stores declaring ``is_encrypted = True`` (plus the
+    RAM-only in-memory store, which never touches disk). Stores that
+    do not declare it receive scalar-free exports and restored sessions
+    fail closed at the next DH rotation (PROTOCOL_SPECIFICATION §3.5).
     """
+
+    is_encrypted: bool
 
     def load(self, peer_id: str) -> bytes | None:
         """Return stored state for ``peer_id`` (identity hex), or None."""

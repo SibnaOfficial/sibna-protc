@@ -77,7 +77,7 @@ jobs:
       # Explicitly list test targets to run; exclude:
       # - test_python_interop: requires Python fixture generation (tested in sdk-interop job)
       # - offensive_test, advanced_offensive_test: weekly schedule only
-      - run: cargo test --no-default-features --features p2p,pqc -p sibna-core --test integration --test gen_interop_vectors --test debug_x3dh --test proptest_properties --test statistical_timing_test -- --test-threads=1
+      - run: cargo test --no-default-features --features p2p,pqc -p sibna-core --test integration --test gen_interop_vectors --test debug_x3dh --test proptest_properties --test statistical_timing_test --test ports_tests -- --test-threads=1
       # Build sibna-server binary required by sibna-tests attack_tests (needs target/debug/sibna-server)
       - run: cargo build -p sibna-server --bin sibna-server
       - run: cargo test --no-default-features --features p2p -p sibna-tests --test integration_tests --test attack_tests --test multi_device_tests --test cover_traffic_tests --test storage_anchor_tests --test group_interop_tests -- --test-threads=1
@@ -227,6 +227,22 @@ jobs:
       - name: Run interop (Windows)
         if: runner.os == 'Windows'
         run: powershell -ExecutionPolicy Bypass -File run_interop.ps1
+
+  # Source-parity for the Python SDK (ADR-001): sdks/python is the single
+  # source of truth; the committed manifest must match the tree, and the
+  # distribution repo (libsa) verifies its packaged copy against it.
+  sdk-parity:
+    name: Python SDK Source-Parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      # Regenerate-and-compare in one: --check recomputes hashes from the
+      # working tree and diffs them against PARITY_MANIFEST.json; any SDK
+      # change without a manifest refresh fails here (run with --write).
+      - run: python3 scripts/check_sdk_parity.py --check
 
   # === SECURITY AUDITS (run on every push/PR) ===
   audit-deny:

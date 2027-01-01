@@ -94,7 +94,7 @@ echo ""
 echo "[6/8] Rust: decrypting Python group fixtures + writing Rust group fixtures..."
 (
     cd "${CORE_DIR}"
-    cargo test --test test_python_group_interop
+    cargo test --test test_python_group_interop -- --ignored
 )
 
 # ---- Step 7: Python installs Rust distribution and decrypts ------------------

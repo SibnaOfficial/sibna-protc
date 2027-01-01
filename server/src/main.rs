@@ -10,14 +10,16 @@
 //!
 //! Transports:
 //!   - REST (HTTP) — prekey operations + auth
-//!   - WebSocket — real-time sealed-envelope relay
+//!   - WebSocket — real-time signed-envelope relay (v3)
 //!
 //! Security:
 //!   - Ed25519 identity binding
 //!   - JWT challenge-response auth
 //!   - Hybrid rate limiting (IP + Identity)
 //!   - Bundle replay protection (bundle_id dedup)
-//!   - Sealed Sender (server never sees sender)
+//!   - Signed-envelope relay (v3: sender_id is VISIBLE to the relay by
+//!     design — sender hiding is a Wire v4 goal, ADR-005, NOT implemented
+//!     in v3; see PHASE0_AUDIT_REPORT.md F1)
 //!   - Offline message queue (7-day TTL, redb)
 //!   - Zero-Reuse prekey compaction
 

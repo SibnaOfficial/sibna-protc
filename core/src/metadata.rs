@@ -1,7 +1,7 @@
 #![allow(missing_docs)]
 //! Metadata Resistance Module
 //!
-//! Closes the final gap: even with Sealed Sender, an observer on the wire can:
+//! Even with a sender-hiding transport, an observer on the wire can:
 //!   1. Correlate message SIZE (variable-length reveals content type)
 //!   2. Correlate message TIMING (activity patterns reveal social graph)
 //!
@@ -66,7 +66,8 @@ pub struct SignedEnvelope {
     pub recipient_id: String,
     /// Encrypted payload hex (Double Ratchet output)
     pub payload_hex: String,
-    /// Sender's identity key hex (visible to recipient, hidden from server)
+    /// Sender's identity key hex (visible to recipient AND to the relay in
+    /// v3; sender hiding from the server is a Wire v4 goal — ADR-005)
     pub sender_id: String,
     /// Unix timestamp
     pub timestamp: i64,

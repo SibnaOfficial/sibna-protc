@@ -102,7 +102,7 @@ try {
     # ---- Step 6: Rust installs Python distribution, decrypts, writes its own -
     Write-Host "`n[6/8] Rust: decrypting Python group fixtures + writing Rust group fixtures..." -ForegroundColor Yellow
     Set-Location $CORE_DIR
-    & cargo test --test test_python_group_interop
+    & cargo test --test test_python_group_interop -- --ignored
     if ($LASTEXITCODE -ne 0) {
         Write-Host "FAIL: Rust group interop tests exited with code $LASTEXITCODE" -ForegroundColor Red
         exit $LASTEXITCODE

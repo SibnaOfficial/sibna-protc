@@ -1,7 +1,10 @@
 //! WebSocket Transport Layer — Real-Time Message Relay
 //!
-//! The server is a pure relay: it NEVER sees plaintext. It routes sealed
-//! envelopes between connected clients. Disconnected recipients get messages
+//! The server is a pure relay: it NEVER sees plaintext. It routes signed
+//! envelopes ("SealedEnvelope" is the historical type name — in v3 the
+//! envelope is signed, NOT sender-sealed; sender_id and recipient_id are
+//! visible to the relay by design, Wire v4/ADR-005 will change this)
+//! between connected clients. Disconnected recipients get messages
 //! queued in redb with a 7-day TTL.
 
 use crate::{auth::validate_jwt, AppState};

@@ -128,13 +128,13 @@ Up to `MAX_SKIPPED_MESSAGES = 2000` out-of-order message keys are cached and are
 The X25519 ratchet private scalar is never written to disk. `dh_local_serde` serializes `None` unconditionally. After a load, `dh_local` is `None`:
 
 - Rust: state restoration primes a fresh ratchet on load.
-- Python: the next DH-ratchet step on decrypt fails closed with a typed rekey error (it must not silently invent a scalar); encrypt-side fresh-pair generation applies when no sending chain exists. Restored sessions that need a DH step on receive MUST re-handshake.
+- Python: the next DH-ratchet step on decrypt fails closed with a typed rekey error (it must not silently invent a scalar); encrypt-side fresh-pair generation applies when no sending chain exists. Restored sessions that need a DH step on receive MUST re-handshake. **Facade exception (Phase 1 / P-A):** `Session.export_state(include_private_dh=True)` may include the current DH scalar for stores that encrypt at rest (the libsignal SessionRecord persistence model; the scalar never appears on the wire). The default export remains scalar-free, and scalar-free restored state keeps the fail-closed behavior above. The Rust core is unchanged.
 
 ### 3.6 Cover Traffic
 
 Cover traffic provides traffic analysis resistance by sending encrypted dummy packets at exponentially distributed intervals (Poisson process). The mean delay is 5 seconds.
 
-**Implementation status:** Rust core, behind the `p2p` feature. Dummy envelopes now use the exact relay canonical signature (§4.1) and are sent through the authenticated relay client (JWT challenge-response, §5), so the server accepts and queues them identically to real traffic — verified end-to-end by `tests/cover_traffic_tests.rs` (`cover_dummy_envelope_accepted_and_queued`). The Python SDK does not implement cover traffic generation.
+**Implementation status:** Rust core, behind the `p2p` feature. Dummy envelopes now use the exact relay canonical signature (§4.1) and are sent through the authenticated relay client (JWT challenge-response, §5), so the server accepts and queues them identically to real traffic — verified end-to-end by `tests/cover_traffic_tests.rs` (`cover_dummy_envelope_accepted_and_queued`). **Python SDK (corrected, Phase 0 F3):** the Python clients expose only a *transport-level* dummy (`send_dummy`/`start_cover_traffic_loop` in `sdks/python/sibna/client.py`) with an **empty payload** and a visible `is_dummy` flag — it is trivially distinguishable from real ratchet traffic and is **not** cover traffic in the sense of this section. Session-bound cover traffic for Python is **Planned** (Wire v4 / Reliability phase); do not claim traffic-analysis resistance from the Python dummy.
 
 **Properties:**
 

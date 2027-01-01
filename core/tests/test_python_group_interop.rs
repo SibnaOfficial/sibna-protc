@@ -35,6 +35,7 @@ fn hex_bytes(v: &Value, key: &str) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "runtime interop: requires Python-generated fixture (run_interop.ps1/sh steps 5-7); Phase 0 F8 isolation fix"]
 fn test_rust_decrypts_python_group_fixture() {
     let fixture = read_fixture("sibna_py_group.json");
     let dist = SenderKeyMessage::from_bytes(&hex_bytes(&fixture, "distribution_bytes"))
@@ -65,6 +66,7 @@ fn test_rust_decrypts_python_group_fixture() {
 }
 
 #[test]
+#[ignore = "runtime interop: part of run_interop.ps1/sh steps 5-7 (writes fixture for Python); Phase 0 F8 isolation fix"]
 fn test_rust_writes_group_fixture_for_python() {
     use ed25519_dalek::SigningKey;
     let signer = SigningKey::from_bytes(&SENDER_ED_SEED);

@@ -1,0 +1,7 @@
+# Pin the harness crate to Kani 0.69's own tested toolchain (installed by
+# `cargo kani setup`). Building the `kani` library crate with the ambient
+# stable toolchain fails with a duplicate-diagnostic-item error in CI,
+# because newer rustc versions changed SIMD diagnostic items that
+# kani 0.69's models also define.
+[toolchain]
+channel = "beta-2026-12-22"

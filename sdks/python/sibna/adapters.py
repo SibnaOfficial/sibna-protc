@@ -194,13 +194,22 @@ class RelayTransport:
             "device_id": 0,
             "sequence_number": seq,
         }
-        try:
-            await self.client._request("POST", "/v1/storage/anchor", payload=payload, auth=True)
-        except NetworkError as exc:
-            if exc.status_code != 429:
-                raise
-            await asyncio.sleep(0.6)
-            await self.client._request("POST", "/v1/storage/anchor", payload=payload, auth=True)
+        # Retry with backoff on 429: the relay's per-IP burst bucket is
+        # shared across facades in tests/embeddings; snapshot persists are
+        # frequent by design (confirmed-push), so transient saturation
+        # must not fail the operation while the window clears.
+        delay = 0.6
+        for _attempt in range(4):
+            try:
+                await self.client._request(
+                    "POST", "/v1/storage/anchor", payload=payload, auth=True
+                )
+                return
+            except NetworkError as exc:
+                if exc.status_code != 429 or _attempt == 3:
+                    raise
+                await asyncio.sleep(delay)
+                delay *= 2
 
     async def anchor_fetch(self) -> Optional[int]:
         return await self.client.fetch_storage_anchor(0)
@@ -397,13 +406,22 @@ class RelayTransportV4:
             "device_id": 0,
             "sequence_number": seq,
         }
-        try:
-            await self.client._request("POST", "/v1/storage/anchor", payload=payload, auth=True)
-        except NetworkError as exc:
-            if exc.status_code != 429:
-                raise
-            await asyncio.sleep(0.6)
-            await self.client._request("POST", "/v1/storage/anchor", payload=payload, auth=True)
+        # Retry with backoff on 429: the relay's per-IP burst bucket is
+        # shared across facades in tests/embeddings; snapshot persists are
+        # frequent by design (confirmed-push), so transient saturation
+        # must not fail the operation while the window clears.
+        delay = 0.6
+        for _attempt in range(4):
+            try:
+                await self.client._request(
+                    "POST", "/v1/storage/anchor", payload=payload, auth=True
+                )
+                return
+            except NetworkError as exc:
+                if exc.status_code != 429 or _attempt == 3:
+                    raise
+                await asyncio.sleep(delay)
+                delay *= 2
 
     async def anchor_fetch(self) -> Optional[int]:
         return await self.client.fetch_storage_anchor(0)

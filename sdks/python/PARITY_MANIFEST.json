@@ -1,7 +1,7 @@
 {
   "pyproject.toml": "ed8f027ce5e83e620a0ef8fe5d1df8a32842c34f54a4cb9f9cb1fdd9701eb0ae",
   "sibna/__init__.py": "313abdd65613ab7248356fa70245e756a3fd16fd433286a36b646d192cc1d2a5",
-  "sibna/adapters.py": "168e81977e08411440b416fe10bc152958480b42170cf9effeeccabaff081c20",
+  "sibna/adapters.py": "8610da0fb449a7a7d2aee04cb0f62968b54756a3be35906cab4d4e5b1888ea24",
   "sibna/client.py": "02f90fc94b0a535ffc8e3e08feee45edcf9ffa0d2c35f2ad7c5adf48143a44e4",
   "sibna/constants.py": "307ddab5c2ef261904a228acd65f740a644ba03af1224f04199c7e3ddf5d95e9",
   "sibna/crypto.py": "2b121970219b45429e43dc92c3a85da87f85fbfdc9aeabee470e39ffc6b7b697",

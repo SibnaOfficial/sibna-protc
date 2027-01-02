@@ -414,8 +414,10 @@ jobs:
           for bin in harness_ratchet harness_handshake harness_serialization; do
             echo "=== Running kani proofs in $bin ==="
             # RUSTFLAGS=-D warnings (workflow env) breaks the kani library
-            # build (register_tool is unstable-gated); clear it for kani.
-            RUSTFLAGS="" cargo kani --bin $bin --default-unwind 10 2>&1 | tail -30
+            # build (register_tool is unstable-gated); UNSET it for kani
+            # (an empty RUSTFLAGS="" is passed as an empty argv element
+            # and breaks kani-compiler's rustc probe — use env -u).
+            env -u RUSTFLAGS cargo kani --bin $bin --default-unwind 10 2>&1 | tail -30
           done
 
   miri:

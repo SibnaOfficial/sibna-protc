@@ -205,7 +205,8 @@ class TestRT05OpkNotRepublished:
     async def test_consumed_opk_not_republished_after_recreate(self):
         hub, alice, bob, _, b_store = await _pair(use_pq=False)
         try:
-            opk_before = BundleV4.from_bytes(hub.fetch_bundle(bob.identity_hex)).onetime_prekey
+            # Peek without claiming (hub fetch now claims/deletes, RT-05).
+            opk_before = BundleV4.from_bytes(hub._bundles[bob.identity_hex]).onetime_prekey
             await alice.send(bob.identity_hex, b"consume")
             assert (await bob.receive(timeout=5)).data == b"consume"
             await bob.close()
@@ -214,7 +215,7 @@ class TestRT05OpkNotRepublished:
                 seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, use_pq=False, store=b_store
             )
             try:
-                opk_after = BundleV4.from_bytes(hub.fetch_bundle(bob2.identity_hex)).onetime_prekey
+                opk_after = BundleV4.from_bytes(hub._bundles[bob2.identity_hex]).onetime_prekey
                 assert opk_after != opk_before
             finally:
                 await bob2.close()

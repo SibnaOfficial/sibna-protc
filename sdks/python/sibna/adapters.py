@@ -70,7 +70,9 @@ class LoopbackHub:
         self._bundles[identity_hex] = bytes(bundle)
 
     def fetch_bundle(self, identity_hex: str) -> Optional[bytes]:
-        return self._bundles.get(identity_hex)
+        # Claim semantics mirror the relay: fetching consumes (deletes) the
+        # stored bundle so a second fetch cannot reuse the same OPK (RT-05).
+        return self._bundles.pop(identity_hex, None)
 
 
 class LoopbackTransport:
@@ -202,7 +204,9 @@ class LoopbackHubV4:
         self._bundles[identity_hex.lower()] = bytes(bundle)
 
     def fetch_bundle(self, identity_hex: str) -> Optional[bytes]:
-        return self._bundles.get(identity_hex.lower())
+        # Claim semantics (RT-05): pop so the same OPK bundle cannot be
+        # fetched twice from this hub.
+        return self._bundles.pop(identity_hex.lower(), None)
 
 
 class LoopbackTransportV4:

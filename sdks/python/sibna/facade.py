@@ -227,6 +227,7 @@ class Sibna:
         self._cover_task: Optional[asyncio.Task[Any]] = None
         self._known_peers: set[str] = set()
         self._v4_features: int = 0
+        self._consumed_opks: Optional[set[int]] = None
 
     # ── Secret-storage gating ───────────────────────────────────────
 
@@ -314,8 +315,7 @@ class Sibna:
                 pq_keypair = (client._pq_public, client._pq_secret)
             upload = getattr(client._directory, "upload_bundle", None)
             published: list[PreKeyBundle] = []
-            opk_candidates: list[Optional[X25519KeyPair]] = list(client._opks) or [None]
-            for opk in opk_candidates:
+            for opk in client._publishable_opks():
                 bundle = generate_peer_bundle(
                     identity_ed=ed,
                     identity_x25519=x,
@@ -374,8 +374,7 @@ class Sibna:
         self._v4_features = features
 
         upload = getattr(self._directory, "upload_bundle", None)
-        opk_candidates2: list[Optional[X25519KeyPair]] = list(self._opks) or [None]
-        for opk in opk_candidates2:
+        for opk in self._publishable_opks():
             bundle = BundleV4.create(
                 identity_ed=self._ed,
                 root_ed=self._ed,
@@ -544,9 +543,8 @@ class Sibna:
         if len(ciphertext) < 32:
             raise CryptoError("Ciphertext too short to establish responder session")
         ephemeral_public = ciphertext[:32]
-        candidates: list[Optional[X25519KeyPair]] = list(self._opks) + [None]
         last_error: Optional[Exception] = None
-        for opk in candidates:
+        for opk_idx, opk in self._opk_candidates():
             session = Session()
             try:
                 session.initiate_as_responder(
@@ -563,6 +561,7 @@ class Sibna:
             except CryptoError as exc:
                 last_error = exc
                 continue
+            self._mark_opk_consumed(opk_idx)  # RT-05: single-use enforced here
             self._sessions[peer_hex] = session
             return session, plaintext
         raise SibnaError(
@@ -875,11 +874,10 @@ class Sibna:
                 # is WRONG — instead the initiator ephemeral is the dh_pub
                 # of the first message (plaintext in v4 by design, §7).
                 ephemeral_public = ciphertext[:32]
-                candidates: list[Optional[X25519KeyPair]] = list(self._opks) + [None]
                 established: Optional[Session] = None
                 plaintext = b""
                 last_error: Optional[Exception] = None
-                for opk in candidates:
+                for opk_idx, opk in self._opk_candidates():
                     try:
                         res_r = x3dh_responder_v4(
                             identity_keypair=self._x,
@@ -909,6 +907,7 @@ class Sibna:
                         continue
                     established = trial
                     plaintext = pt_try
+                    self._mark_opk_consumed(opk_idx)  # RT-05: single-use enforced
                     break
                 if established is None:
                     if self._note_drop("establish_failed"):
@@ -1048,6 +1047,37 @@ class Sibna:
         if self._wire == 4:
             return await self._receive_v4(timeout)
         return await self._receive_v3(timeout)
+
+    # ── OPK consumption tracking (RT-05) ────────────────────────────
+
+    def _load_consumed_opks(self) -> set[int]:
+        if self._consumed_opks is None:
+            raw = self._store.load("self:opk_consumed")
+            self._consumed_opks = set(json.loads(raw.decode("utf-8"))) if raw else set()
+        return self._consumed_opks
+
+    def _mark_opk_consumed(self, idx: Optional[int]) -> None:
+        if idx is None:
+            return
+        consumed = self._load_consumed_opks()
+        if idx not in consumed:
+            consumed.add(idx)
+            self._store.save("self:opk_consumed", json.dumps(sorted(consumed)).encode("utf-8"))
+
+    def _opk_candidates(self) -> list[tuple[Optional[int], Optional[X25519KeyPair]]]:
+        """Unconsumed pool entries (index, keypair) plus the SPK-only fallback."""
+        consumed = self._load_consumed_opks()
+        out: list[tuple[Optional[int], Optional[X25519KeyPair]]] = [
+            (i, opk) for i, opk in enumerate(self._opks) if i not in consumed
+        ]
+        out.append((None, None))
+        return out
+
+    def _publishable_opks(self) -> list[Optional[X25519KeyPair]]:
+        """Pool keys not yet consumed; SPK-only fallback when exhausted."""
+        consumed = self._load_consumed_opks()
+        fresh = [opk for i, opk in enumerate(self._opks) if i not in consumed]
+        return fresh or [None]
 
     def pop_receipts(self) -> list[tuple[str, bytes]]:
         """Drain received v4 delivery receipts [(peer_hex, message_id)]."""

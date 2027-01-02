@@ -607,26 +607,23 @@ async fn fetch_prekey_handler(
     let resort_key = format!("prekey_resort:{}", root_id);
 
     let mut fetched_bundles_hex = Vec::new();
-    let mut keys_to_delete = Vec::new();
 
-    // 1. Fetch at most ONE standard One-Time PreKey per request, and
-    // claim (delete) only that bundle. Returning/deleting the whole
-    // prefix let a single request drain every prekey the victim had.
-    if let Some((key, bundle_bytes)) = state
-        .db
-        .tree_prekeys
-        .scan_prefix(prefix.as_bytes())
-        .into_iter()
-        .next()
-    {
-        keys_to_delete.push(key);
+    // 1. Fetch at most ONE standard One-Time PreKey per request, claimed
+    // atomically (RT-05): `remove` returns the value to exactly one
+    // racing fetcher; losers move to the next candidate. Returning/
+    // deleting the whole prefix let a single request drain every
+    // prekey the victim had.
+    for (key, bundle_bytes) in state.db.tree_prekeys.scan_prefix(prefix.as_bytes()) {
+        if state.db.tree_prekeys.remove(key.as_slice()).is_err() {
+            continue;
+        }
         if let Ok(bundle) = sibna_core::handshake::PreKeyBundle::from_bytes(&bundle_bytes) {
             if bundle.validate().is_ok() {
                 fetched_bundles_hex.push(hex::encode(&bundle_bytes));
+                break;
             }
         }
-        // Invalid/expired stored bundle: claimed for deletion above
-        // without being returned.
+        // Invalid/expired claimed bundle: burned by the claim, try next.
     }
 
     // 2. PILLAR 2: If no one-time keys are available, fallback to Last Resort Key
@@ -642,7 +639,7 @@ async fn fetch_prekey_handler(
                         "WARN: PreKey starvation for {} — using Last Resort Key!",
                         root_id.get(..16).unwrap_or(&root_id)
                     );
-                    // We DO NOT add it to keys_to_delete. It persists forever.
+                    // Last-resort bundle is NOT claimed/deleted (persists).
                 }
             }
         }
@@ -652,11 +649,8 @@ async fn fetch_prekey_handler(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    // Zero-Reuse: delete one-time keys after fetch
-    for key in keys_to_delete {
-        let _ = state.db.tree_prekeys.remove(key);
-    }
-
+    // Zero-Reuse: one-time bundles were already deleted atomically at
+    // claim time above (RT-05); nothing further to delete here.
     if !using_resort {
         info!(
             "Fetched {} One-Time PreKey(s) and compacted for {}",
@@ -1275,15 +1269,13 @@ async fn fetch_prekey_v4_handler(
     }
     let prefix = format!("v4prekey:{root_id}:");
     let now = v4_now_unix().max(0) as u64;
-    if let Some((key, bundle_bytes)) = state
-        .db
-        .tree_prekeys
-        .scan_prefix(prefix.as_bytes())
-        .into_iter()
-        .next()
-    {
-        // Claim (delete) exactly one bundle per fetch, as in v3.
-        let _ = state.db.tree_prekeys.remove(key.as_slice());
+    // RT-05 atomic claim: `remove` is a single write transaction — only
+    // the fetcher whose remove returns the value owns the bundle; racing
+    // fetchers get None and move to the next candidate (or 404).
+    for (key, bundle_bytes) in state.db.tree_prekeys.scan_prefix(prefix.as_bytes()) {
+        if state.db.tree_prekeys.remove(key.as_slice()).is_err() {
+            continue;
+        }
         if let Ok(bundle) = sibna_core::wire_v4::BundleV4::from_bytes(&bundle_bytes) {
             if bundle.validate(now).is_ok() {
                 return (
@@ -1295,6 +1287,7 @@ async fn fetch_prekey_v4_handler(
                     .into_response();
             }
         }
+        // Invalid/expired claimed bundle: burned by the claim, try next.
     }
     StatusCode::NOT_FOUND.into_response()
 }

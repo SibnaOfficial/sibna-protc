@@ -220,7 +220,9 @@ class LoopbackHubV4:
 
     def __init__(self) -> None:
         self._queues_by_token: Dict[str, "asyncio.Queue[bytes]"] = {}
-        self._bundles: Dict[str, bytes] = {}
+        # Multiple bundles per identity (OPK pool), mirroring the relay's
+        # per-bundle keys; fetch claims (pops) exactly one (RT-05).
+        self._bundles: Dict[str, list[bytes]] = {}
         self._anchors: Dict[str, int] = {}  # RT-03: hub-side monotonic anchors
 
     def bind_token(self, token_hex: str, queue: "asyncio.Queue[bytes]") -> None:
@@ -234,12 +236,15 @@ class LoopbackHubV4:
         q.put_nowait(frame)
 
     def publish_bundle(self, identity_hex: str, bundle: bytes) -> None:
-        self._bundles[identity_hex.lower()] = bytes(bundle)
+        self._bundles.setdefault(identity_hex.lower(), []).append(bytes(bundle))
 
     def fetch_bundle(self, identity_hex: str) -> Optional[bytes]:
-        # Claim semantics (RT-05): pop so the same OPK bundle cannot be
-        # fetched twice from this hub.
-        return self._bundles.pop(identity_hex.lower(), None)
+        # Claim semantics (RT-05): pop one bundle so the same OPK bundle
+        # cannot be fetched twice from this hub.
+        queue = self._bundles.get(identity_hex.lower())
+        if not queue:
+            return None
+        return queue.pop(0)
 
 
 class LoopbackTransportV4(_LoopbackAnchorMixin):

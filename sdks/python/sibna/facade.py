@@ -309,8 +309,25 @@ class Sibna:
         if callable(authenticate):
             await authenticate()
         await transport.connect()
-        client._ensure_seq()
         await client._refresh_anchor()  # RT-03 anchor high-water mark
+        # RT-03 startup gate: an existing store whose seq lags the anchor
+        # is a rolled-back backup — refuse to operate (protects session
+        # loads AND OPK republication, RT-05). A genuinely fresh store
+        # (no seq key) adopts the anchor instead of bricking reinstalls.
+        _raw_seq = client._store.load("self:state_seq")
+        if _raw_seq is None:
+            client._state_seq = client._anchor_remote_seq
+            if client._anchor_remote_seq:
+                client._store.save(
+                    "self:state_seq", str(client._anchor_remote_seq).encode("ascii")
+                )
+        elif client._anchor_remote_seq > int(_raw_seq.decode("ascii")):
+            raise SibnaError(
+                "rollback detected at startup: local state seq "
+                f"{int(_raw_seq.decode('ascii'))} < anchor {client._anchor_remote_seq}; refusing to operate"
+            )
+        else:
+            client._state_seq = int(_raw_seq.decode("ascii"))
 
         if wire == 4:
             await client._setup_wire4(seed)
@@ -474,6 +491,12 @@ class Sibna:
         state["facade_seq"] = seq
         if self._wire == 4 and peer_hex in self._profiles:
             state["facade_profile"] = self._profiles[peer_hex]
+        # RT-03 hardening: authenticate the sequence binding itself. The
+        # signature covers the whole exported state (including facade_seq),
+        # so editing the embedded seq in a restored backup is detectable —
+        # a bare counter in the same files would not be (review point 3).
+        payload = json.dumps(state, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        state["facade_sig"] = self._identity.sign(payload).hex()
         self._store.save(peer_hex, json.dumps(state).encode("utf-8"))
         # Push the new high-water mark to the independent anchor (RT-03).
         push = getattr(self._transport, "anchor_push", None)
@@ -500,6 +523,22 @@ class Sibna:
         if raw is None:
             return None
         decoded = json.loads(raw.decode("utf-8"))
+        # RT-03: verify the seq-binding signature BEFORE trusting any field.
+        sig_hex = decoded.pop("facade_sig", None) if isinstance(decoded, dict) else None
+        if sig_hex is not None:
+            payload = json.dumps(decoded, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            try:
+                sig_ok = Ed25519KeyPair.verify_with_key(
+                    self._ed.public_key, payload, bytes.fromhex(sig_hex)
+                )
+            except Exception:
+                sig_ok = False
+            if not sig_ok:
+                raise SibnaError(
+                    "session state signature invalid (tampered or rolled back); refusing load"
+                )
+        elif self._anchor_remote_seq:
+            raise SibnaError("unsigned session state cannot be trusted with an anchor present")
         if isinstance(decoded, dict) and "facade_profile" in decoded:
             self._profiles[peer_hex] = int(decoded.pop("facade_profile"))
         # RT-03: embedded sequence must not lag the independent anchor.
@@ -692,19 +731,12 @@ class Sibna:
 
     # ── Wire v4 messaging ───────────────────────────────────────────
 
-    async def _peer_info_v4(self, peer_hex: str) -> dict[str, Any]:
-        cached = self._peer_info.get(peer_hex)
-        if cached is not None:
-            return cached
-        stored = self._store.load(f"peer:{peer_hex}:bundleinfo")
-        if stored is not None:
-            info: dict[str, Any] = json.loads(stored.decode("utf-8"))
-            self._peer_info[peer_hex] = info
-            return info
+    async def _fetch_bundle_v4(self, peer_hex: str) -> BundleV4:
+        """Fetch + validate a peer's BundleV4 (directory fetch; spends a
+        rate token first on relay transports)."""
         fetch = getattr(self._directory, "fetch_bundle", None)
         if not callable(fetch):
             raise SibnaError("No bundle directory configured on this Sibna client")
-        # v4 directory fetch may require a rate token (data-plane bundles).
         bundle_bytes = None
         fetch_with_token = getattr(self._directory, "fetch_bundle_with_token", None)
         if callable(fetch_with_token):
@@ -717,6 +749,18 @@ class Sibna:
         bundle.validate()
         if bundle.identity_key.hex() != peer_hex:
             raise CryptoError("Fetched BundleV4 identity does not match requested peer")
+        return bundle
+
+    async def _peer_info_v4(self, peer_hex: str) -> dict[str, Any]:
+        cached = self._peer_info.get(peer_hex)
+        if cached is not None:
+            return cached
+        stored = self._store.load(f"peer:{peer_hex}:bundleinfo")
+        if stored is not None:
+            info: dict[str, Any] = json.loads(stored.decode("utf-8"))
+            self._peer_info[peer_hex] = info
+            return info
+        bundle = await self._fetch_bundle_v4(peer_hex)
         info = {
             "sealed_sender_pub": bundle.sealed_sender_pub.hex(),
             "mailbox_token": bundle.mailbox_token.hex(),
@@ -928,6 +972,24 @@ class Sibna:
 
             session = self._load_session(peer_hex)
             if session is None:
+                # RT-01 trust anchor (review clarification): the claimed
+                # sender identity must match the sender's PUBLISHED BundleV4
+                # (signed by sender_ed, binding ed<->x25519 prekeys). The
+                # sealed-box signature proves the sender holds sender_ed's
+                # key; this cross-check proves the session X25519 key in the
+                # box is the one that identity published — a self-asserted
+                # keypair alone is never trusted. Unpublished/mismatched
+                # senders are dropped fail-closed.
+                try:
+                    pin_bundle = await self._fetch_bundle_v4(peer_hex)
+                except Exception:
+                    if self._note_drop("pin_bundle_unavailable"):
+                        raise SibnaError("receive flood: dropping too many invalid frames")
+                    continue
+                if pin_bundle.x25519_identity_key != sealed_plain.sender_x25519:
+                    if self._note_drop("pin_x25519_mismatch"):
+                        raise SibnaError("receive flood: dropping too many invalid frames")
+                    continue
                 # Responder establishment with OPK-pool trials.
                 if len(ciphertext) < 32:
                     continue

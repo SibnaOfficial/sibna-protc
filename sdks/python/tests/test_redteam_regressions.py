@@ -213,8 +213,8 @@ class TestRT05OpkNotRepublished:
     async def test_consumed_opk_not_republished_after_recreate(self):
         hub, alice, bob, _, b_store = await _pair(use_pq=False)
         try:
-            # Peek without claiming (hub fetch now claims/deletes, RT-05).
-            opk_before = BundleV4.from_bytes(hub._bundles[bob.identity_hex]).onetime_prekey
+            # Peek the first claimable bundle without claiming (RT-05).
+            opk_before = BundleV4.from_bytes(hub._bundles[bob.identity_hex][0]).onetime_prekey
             await alice.send(bob.identity_hex, b"consume")
             assert (await bob.receive(timeout=5)).data == b"consume"
             await bob.close()
@@ -223,7 +223,7 @@ class TestRT05OpkNotRepublished:
                 seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, use_pq=False, store=b_store
             )
             try:
-                opk_after = BundleV4.from_bytes(hub._bundles[bob2.identity_hex]).onetime_prekey
+                opk_after = BundleV4.from_bytes(hub._bundles[bob2.identity_hex][0]).onetime_prekey
                 assert opk_after != opk_before
             finally:
                 await bob2.close()
@@ -264,6 +264,86 @@ class TestSuspicionConcurrency:
             await bob.close()
 
 
+class TestRT01BundleMismatch:
+    async def test_signed_by_claimed_identity_but_wrong_x25519_rejected(self):
+        """Even a CORRECT signature by Alice's key is rejected when the
+        sealed X25519 key differs from Alice's published BundleV4
+        x25519_identity_key (review point RT-01 trust anchor)."""
+        hub, alice, bob, _, _ = await _pair(use_pq=False)
+        eve = await Sibna.create(
+            seed=EVE_SEED, transport=_lb(hub, EVE_SEED), wire=4, use_pq=False
+        )
+        try:
+            session = await eve._outbound_session_v4(bob.identity_hex)
+            info = await eve._peer_info_v4(bob.identity_hex)
+            profile = eve._profiles[bob.identity_hex]
+            ad_forged = v4_associated_data(
+                bytes.fromhex(alice.identity_hex), bytes.fromhex(bob.identity_hex), profile
+            )
+            from sibna.facade import _MSG_MAGIC
+
+            framed = _MSG_MAGIC + b"\x00" + b"valid sig, wrong x25519"
+            ct = session.encrypt(
+                pad_to_bucket(pad_message(framed, PaddingMode.Standard)),
+                associated_data=ad_forged,
+            )
+            eve._save_session(bob.identity_hex, session)
+            message_id = bytes([0xEE] * 16)
+            token_raw = bytes.fromhex(info["mailbox_token"])
+            sealed = seal_sender(
+                recipient_sealed_pub=bytes.fromhex(info["sealed_sender_pub"]),
+                mailbox_token_raw=token_raw,
+                message_id=message_id,
+                payload=ct,
+                plain=SealedSenderPlaintext(
+                    sender_ed=bytes.fromhex(alice.identity_hex),
+                    sender_x25519=eve._x.public_key,  # NOT Alice's published x25519
+                    sender_device=0,
+                    sender_signing=bytes.fromhex(alice.identity_hex),
+                    expiry=int(time.time()) + 3600,
+                ),
+                signer_ed=alice._ed,  # signature itself is VALID for claimed identity
+                recipient_ed=bytes.fromhex(bob.identity_hex),
+            )
+            env = {
+                "v": 4,
+                "mailbox_token": token_raw.hex(),
+                "message_id": message_id.hex(),
+                "payload_hex": ct.hex(),
+                "sealed_sender": sealed.to_json(),
+                "rate_token": "00" * 32,
+                "profile": profile,
+                "ts": 0,
+                "compressed": False,
+            }
+            await eve._transport.send_frame(json.dumps(env).encode())
+            with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                await bob.receive(timeout=2)
+        finally:
+            await alice.close()
+            await bob.close()
+            await eve.close()
+
+
+class TestRT03SeqTamper:
+    async def test_edited_embedded_seq_detected_by_signature(self):
+        hub, alice, bob, _, b_store = await _pair(use_pq=False)
+        try:
+            await alice.send(bob.identity_hex, b"m1")
+            assert (await bob.receive(timeout=5)).data == b"m1"
+            raw = b_store.load(alice.identity_hex)
+            state = json.loads(raw.decode())
+            state["facade_seq"] = 999999  # attacker bumps seq to bypass anchor lag check
+            b_store.save(alice.identity_hex, json.dumps(state).encode())
+            bob._sessions.clear()
+            await alice.send(bob.identity_hex, b"m2")
+            with pytest.raises(SibnaError):
+                await bob.receive(timeout=3)
+        finally:
+            await alice.close()
+            await bob.close()
+
+
 class TestRT06PqFirstLossRecovery:
     async def test_pq_recovers_when_first_message_dropped(self):
         hub, alice, bob, _, _ = await _pair(use_pq=True)
@@ -274,6 +354,32 @@ class TestRT06PqFirstLossRecovery:
             await alice.send(bob.identity_hex, b"second-survives")
             msg = await bob.receive(timeout=5)
             assert msg.data == b"second-survives"
+        finally:
+            await alice.close()
+            await bob.close()
+
+    async def test_pq_recovers_after_two_drops_and_duplicate_is_safe(self):
+        """Idempotence: repeated loss of early messages still establishes
+        once ANY kem_ct-carrying message arrives; a duplicate redelivery
+        of the establishing message is dropped by replay protection
+        without corrupting the session (next genuine message flows)."""
+        hub, alice, bob, _, _ = await _pair(use_pq=True)
+        q = bob._transport._queue
+        try:
+            await alice.send(bob.identity_hex, b"lost-1")
+            q.get_nowait()
+            await alice.send(bob.identity_hex, b"lost-2")
+            q.get_nowait()
+            await alice.send(bob.identity_hex, b"third-establishes")
+            frame3 = q.get_nowait()
+            await q.put(frame3)
+            assert (await bob.receive(timeout=5)).data == b"third-establishes"
+            # Duplicate redelivery of the establishing frame: dropped, no
+            # duplicate delivery, session unharmed.
+            await q.put(frame3)
+            await alice.send(bob.identity_hex, b"fourth-genuine")
+            msg = await bob.receive(timeout=5)
+            assert msg.data == b"fourth-genuine"
         finally:
             await alice.close()
             await bob.close()

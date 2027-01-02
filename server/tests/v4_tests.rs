@@ -381,6 +381,90 @@ async fn v4_dedup_race_exactly_one_accepted() {
 }
 
 #[tokio::test]
+async fn v4_bundle_claim_atomic_under_concurrency() {
+    // RT-05 regression: 8 parallel fetches for a single published bundle
+    // must yield exactly one 200 (atomic claim), the rest 404.
+    let (addr, _unused) = spawn_server().await;
+    let base = format!("http://{addr}");
+    let client = Client::new();
+    let bob_signing = SigningKey::from_bytes(&[7u8; 32]);
+    let bob_ed = bob_signing.verifying_key().to_bytes();
+    let bob_hex = hex::encode(bob_ed);
+    let bob_jwt = mock_jwt(&bob_hex);
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    let epoch = now / 86_400;
+    let token = mailbox_token(&[0x42u8; 32], epoch, 0);
+
+    let bob_sealed_pub = PublicKey::from(&StaticSecret::from([9u8; 32])).to_bytes();
+    let bundle = BundleV4::create(
+        &bob_signing,
+        &bob_signing,
+        [0x22; 32],
+        [0x33; 32],
+        FEATURE_ENC_HEADER | FEATURE_SEALED_SENDER,
+        0,
+        0,
+        Some([0x44; 32]),
+        None,
+        bob_sealed_pub,
+        token,
+        epoch,
+        now,
+        now + 86_400,
+    );
+    let resp = client
+        .post(format!("{base}/v4/prekeys/upload"))
+        .bearer_auth(&bob_jwt)
+        .json(&json!({ "bundle_hex": hex::encode(bundle.to_bytes()) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let mut commitments = Vec::new();
+    for i in 0u8..8 {
+        let (_t, c) = rate_token_and_commitment(0xD0 + i);
+        commitments.push(c);
+    }
+    let resp = client
+        .post(format!("{base}/v4/tokens/issue"))
+        .bearer_auth(&bob_jwt)
+        .json(&json!({ "commitments": commitments }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let mut handles = Vec::new();
+    for i in 0u8..8 {
+        let (tok, _c) = rate_token_and_commitment(0xD0 + i);
+        let client2 = client.clone();
+        let url2 = base.clone();
+        let bob_hex2 = bob_hex.clone();
+        handles.push(tokio::spawn(async move {
+            client2
+                .get(format!("{url2}/v4/prekeys/{bob_hex2}"))
+                .header("x-sibna-rate-token", tok)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }));
+    }
+    let mut statuses = Vec::new();
+    for h in handles {
+        statuses.push(h.await.unwrap());
+    }
+    statuses.sort_unstable();
+    assert_eq!(
+        statuses,
+        vec![200, 404, 404, 404, 404, 404, 404, 404],
+        "exactly one concurrent bundle claim may succeed"
+    );
+}
+
+#[tokio::test]
 async fn v4_rate_token_quota_atomic_under_concurrency() {
     // Suspicion check (now regression): parallel issuance for one account
     // must never exceed the epoch quota (atomic incr).

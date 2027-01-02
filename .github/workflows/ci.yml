@@ -392,11 +392,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install CBMC
         run: |
-          wget -q https://github.com/diffblue/cbmc/releases/download/cbmc-5.94.0/cbmc-5.94.0-linux-x86_64.tar.gz
-          tar -xzf cbmc-5.94.0-linux-x86_64.tar.gz
-          sudo cp cbmc-5.94.0-linux-x86_64/bin/cbmc /usr/local/bin/
-          sudo cp cbmc-5.94.0-linux-x86_64/bin/goto-cc /usr/local/bin/
-          sudo cp cbmc-5.94.0-linux-x86_64/bin/goto-instrument /usr/local/bin/
+          # Upstream renamed assets (the old .tar.gz URL 404s, breaking
+          # scheduled runs since Dec 2026); install the Ubuntu 22.04 .deb.
+          wget -q https://github.com/diffblue/cbmc/releases/download/cbmc-5.94.0/ubuntu-22.04-cbmc-5.94.0-Linux.deb
+          sudo apt-get update -qq && sudo apt-get install -y ./ubuntu-22.04-cbmc-5.94.0-Linux.deb
       - name: Install Kani
         run: |
           cargo install --locked kani-verifier

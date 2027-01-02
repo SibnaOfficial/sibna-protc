@@ -318,9 +318,7 @@ class Sibna:
         if _raw_seq is None:
             client._state_seq = client._anchor_remote_seq
             if client._anchor_remote_seq:
-                client._store.save(
-                    "self:state_seq", str(client._anchor_remote_seq).encode("ascii")
-                )
+                client._store.save("self:state_seq", str(client._anchor_remote_seq).encode("ascii"))
         elif client._anchor_remote_seq > int(_raw_seq.decode("ascii")):
             raise SibnaError(
                 "rollback detected at startup: local state seq "

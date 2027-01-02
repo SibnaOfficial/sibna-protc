@@ -127,7 +127,14 @@ unsafe impl Sync for SecureMemory {}
 
 // ── platform helpers ────────────────────────────────────────────────────
 
-#[cfg(unix)]
+#[cfg(all(unix, miri))]
+fn lock_bytes(_data: &mut [u8]) -> bool {
+    // Miri cannot model mlock(2); report "not locked" honestly under Miri
+    // instead of invoking an unmodelled FFI (CI Miri job).
+    false
+}
+
+#[cfg(all(unix, not(miri)))]
 fn lock_bytes(data: &mut [u8]) -> bool {
     // SAFETY: data.as_ptr() is a valid pointer to data.len() bytes
     // for the entire scope of `data`; the Box keeps the address stable.
@@ -147,7 +154,10 @@ fn lock_bytes(data: &mut [u8]) -> bool {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, miri))]
+fn unlock_bytes(_data: &mut [u8]) {}
+
+#[cfg(all(unix, not(miri)))]
 fn unlock_bytes(data: &mut [u8]) {
     // SAFETY: same as lock_bytes.
     let rc = unsafe { munlock(data.as_ptr() as *const _, data.len()) };
@@ -162,7 +172,12 @@ fn unlock_bytes(data: &mut [u8]) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, miri))]
+fn lock_bytes(_data: &mut [u8]) -> bool {
+    false
+}
+
+#[cfg(all(windows, not(miri)))]
 fn lock_bytes(data: &mut [u8]) -> bool {
     // SAFETY: data.as_ptr() is a valid pointer to data.len() bytes
     // for the entire scope of `data`; the Box keeps the address stable.
@@ -183,7 +198,10 @@ fn lock_bytes(data: &mut [u8]) -> bool {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, miri))]
+fn unlock_bytes(_data: &mut [u8]) {}
+
+#[cfg(all(windows, not(miri)))]
 fn unlock_bytes(data: &mut [u8]) {
     // SAFETY: same as lock_bytes.
     let ok = unsafe { VirtualUnlock(data.as_ptr() as *const _, data.len()) };

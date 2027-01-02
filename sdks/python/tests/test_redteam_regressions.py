@@ -270,9 +270,7 @@ class TestRT01BundleMismatch:
         sealed X25519 key differs from Alice's published BundleV4
         x25519_identity_key (review point RT-01 trust anchor)."""
         hub, alice, bob, _, _ = await _pair(use_pq=False)
-        eve = await Sibna.create(
-            seed=EVE_SEED, transport=_lb(hub, EVE_SEED), wire=4, use_pq=False
-        )
+        eve = await Sibna.create(seed=EVE_SEED, transport=_lb(hub, EVE_SEED), wire=4, use_pq=False)
         try:
             session = await eve._outbound_session_v4(bob.identity_hex)
             info = await eve._peer_info_v4(bob.identity_hex)

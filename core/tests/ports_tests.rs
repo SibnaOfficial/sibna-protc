@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 #[test]
 fn identity_provider_signs_and_verifies_via_trait_object() {
-    let ctx = SecureContext::new(Config::default(), Some(b"SecurePass1!")).unwrap();
+    // No master password: CI's integration job builds without the argon2
+    // feature, where password contexts fail closed by design (KeyDerivationFailed).
+    let ctx = SecureContext::new(Config::default(), None).unwrap();
     let identity = ctx.generate_identity().unwrap();
 
     let provider: Arc<dyn IdentityProvider> = Arc::new(ctx);

@@ -205,12 +205,12 @@ impl ZeroizeOnDrop for SecureRandom {}
 impl Drop for SecureRandom {
     fn drop(&mut self) {
         self.zeroize();
-        #[cfg(windows)]
+        #[cfg(all(windows, not(miri)))]
         unsafe {
             use windows_sys::Win32::System::Memory::VirtualUnlock;
             let _ = VirtualUnlock(self.entropy_pool.as_ptr() as *const _, ENTROPY_POOL_SIZE);
         }
-        #[cfg(unix)]
+        #[cfg(all(unix, not(miri)))]
         unsafe {
             let _ = libc::munlock(self.entropy_pool.as_ptr() as *const _, ENTROPY_POOL_SIZE);
         }

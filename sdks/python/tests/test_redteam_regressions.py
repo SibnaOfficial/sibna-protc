@@ -223,6 +223,38 @@ class TestRT05OpkNotRepublished:
             await alice.close()
 
 
+class TestSuspicionConcurrency:
+    async def test_concurrent_sends_same_peer_all_delivered(self):
+        hub, alice, bob, _, _ = await _pair(use_pq=False)
+        try:
+            await asyncio.gather(
+                *[alice.send(bob.identity_hex, f"m{i}".encode()) for i in range(20)]
+            )
+            got = set()
+            for _ in range(20):
+                got.add((await bob.receive(timeout=5)).data)
+            assert got == {f"m{i}".encode() for i in range(20)}
+        finally:
+            await alice.close()
+            await bob.close()
+
+    async def test_concurrent_receives_no_loss_or_duplication(self):
+        hub, alice, bob, _, _ = await _pair(use_pq=False)
+        try:
+            async def _recv():
+                return (await bob.receive(timeout=10)).data
+
+            tasks = [asyncio.create_task(_recv()), asyncio.create_task(_recv())]
+            await asyncio.sleep(0.2)
+            await alice.send(bob.identity_hex, b"one")
+            await alice.send(bob.identity_hex, b"two")
+            results = await asyncio.gather(*tasks)
+            assert set(results) == {b"one", b"two"}
+        finally:
+            await alice.close()
+            await bob.close()
+
+
 class TestRT06PqFirstLossRecovery:
     async def test_pq_recovers_when_first_message_dropped(self):
         hub, alice, bob, _, _ = await _pair(use_pq=True)

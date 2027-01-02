@@ -438,6 +438,20 @@ class DoubleRatchet:
             if found is None:
                 raise CryptoError("Decryption failed (v4 header trial exhausted)")
             cur_at, header_fields = found
+            # Timing-leak mitigation (P-AB suspicion): pad trial work to a
+            # multiple of 64 header-key derivations so decrypt latency does
+            # not linear-read message_number at fine grain. Residual leak is
+            # coarse (64-message blocks) and documented in the report.
+            _steps = len(walked) + 1
+            _scratch = cur_at
+            for _ in range((-_steps) % 64):
+                # Dummy full trial step (header-key derive + ChaCha attempt
+                # + chain advance) matching real per-step cost, discarded.
+                self._try_header_v4(enc_header, _scratch.derive_header_key())
+                _res = _scratch.next_message_key()
+                if _res is None:
+                    break
+                _scratch = _res[1]
             for idx_i, mk_i, hk_i in walked:
                 candidate.skipped_keys[(remote_dh_pub, idx_i)] = mk_i
                 candidate.skipped_header_keys[(remote_dh_pub, idx_i)] = hk_i

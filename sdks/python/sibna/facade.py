@@ -230,6 +230,8 @@ class Sibna:
         self._consumed_opks: Optional[set[int]] = None
         self._state_seq: Optional[int] = None
         self._anchor_remote_seq: int = 0
+        self._receive_lock = asyncio.Lock()
+        self._send_locks: dict[str, asyncio.Lock] = {}
 
     # ── Secret-storage gating ───────────────────────────────────────
 
@@ -1083,16 +1085,23 @@ class Sibna:
     # ── Public messaging ────────────────────────────────────────────
 
     async def send(self, peer: Any, data: Any) -> None:
-        """Encrypt and send ``data`` (bytes/str/dict/list) to ``peer``."""
+        """Encrypt and send ``data`` (bytes/str/dict/list) to ``peer``.
+
+        Concurrent sends to the SAME peer are serialized per-peer (ratchet
+        state advancement must be atomic per message); sends to different
+        peers proceed independently.
+        """
         if self._closed:
             raise SibnaError("Sibna client is closed")
         await self._refresh_anchor()
         peer_hex = _peer_hex(peer)
         self._known_peers.add(peer_hex)
-        if self._wire == 4:
-            await self._send_v4(peer_hex, data)
-        else:
-            await self._send_v3(peer_hex, data)
+        lock = self._send_locks.setdefault(peer_hex, asyncio.Lock())
+        async with lock:
+            if self._wire == 4:
+                await self._send_v4(peer_hex, data)
+            else:
+                await self._send_v3(peer_hex, data)
 
     async def receive(self, timeout: Optional[float] = None) -> ReceivedMessage:
         """Await the next verified, decrypted inbound message.
@@ -1103,9 +1112,12 @@ class Sibna:
         if self._closed:
             raise SibnaError("Sibna client is closed")
         await self._refresh_anchor()  # RT-03: refresh anchor before loading state
-        if self._wire == 4:
-            return await self._receive_v4(timeout)
-        return await self._receive_v3(timeout)
+        # Serialize receivers: concurrent receive() calls must not race the
+        # session-load/decrypt/save sequence (one caller gets each message).
+        async with self._receive_lock:
+            if self._wire == 4:
+                return await self._receive_v4(timeout)
+            return await self._receive_v3(timeout)
 
     # ── OPK consumption tracking (RT-05) ────────────────────────────
 

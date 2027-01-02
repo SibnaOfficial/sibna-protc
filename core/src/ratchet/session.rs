@@ -496,6 +496,24 @@ impl DoubleRatchetSession {
         }
         let (mut cur_at, hdr) = found.ok_or(ProtocolError::DecryptionFailed)?;
         hdr.validate()?;
+        // Timing-leak mitigation (P-AB): pad trial derivations to a multiple
+        // of 64 (mirrors the Python implementation; coarse residual only).
+        {
+            let steps = walked.len() + 1;
+            let mut scratch = cur_at.clone();
+            for _ in 0..((64 - (steps % 64)) % 64) {
+                // Dummy full trial step (derive + AEAD attempt + advance)
+                // matching real per-step cost; result discarded.
+                if let Some(hk) = scratch.derive_header_key() {
+                    let _ = crate::wire_v4::header_v4_decrypt(message, &hk);
+                }
+                match scratch.next_message_key() {
+                    Some(_mk) => {}
+                    None => break,
+                }
+                // next_message_key advances in place in the Rust ChainKey.
+            }
+        }
         for (idx, mk_i, hk_i) in walked {
             clone.add_skipped_key_with_header(dh_pub, idx, mk_i, hk_i);
         }

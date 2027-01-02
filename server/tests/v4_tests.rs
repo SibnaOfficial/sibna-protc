@@ -255,7 +255,10 @@ async fn v4_end_to_end_mailbox_flow_and_server_view() {
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 1);
     let got: EnvelopeV4 = serde_json::from_value(messages[0].clone()).unwrap();
-    assert_eq!(got.mailbox_token, token_id, "stored envelope must carry only the token hash (RT-10)");
+    assert_eq!(
+        got.mailbox_token, token_id,
+        "stored envelope must carry only the token hash (RT-10)"
+    );
     let opened = sibna_core::wire_v4::open_sender(
         &got.sealed_sender.to_box().unwrap(),
         &bob_sealed_priv,
@@ -418,6 +421,9 @@ async fn v4_rate_token_quota_atomic_under_concurrency() {
         }
     }
     // 8 batches * 200 = 1600 offered; quota 1024 -> at most 5 batches (1000).
-    assert!(ok_count <= 5, "quota overshoot: {ok_count} batches accepted");
+    assert!(
+        ok_count <= 5,
+        "quota overshoot: {ok_count} batches accepted"
+    );
     assert!(ok_count >= 1);
 }

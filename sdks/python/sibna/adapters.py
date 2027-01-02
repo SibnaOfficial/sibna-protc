@@ -91,7 +91,8 @@ class _LoopbackAnchorMixin:
             self._hub._anchors[self.identity_hex] = seq
 
     def anchor_fetch(self) -> Optional[int]:
-        return self._hub._anchors.get(self.identity_hex)
+        result: Optional[int] = self._hub._anchors.get(self.identity_hex)
+        return result
 
 
 class LoopbackTransport(_LoopbackAnchorMixin):
@@ -116,7 +117,8 @@ class LoopbackTransport(_LoopbackAnchorMixin):
     async def recv_frame(self) -> bytes:
         if self._closed:
             raise NetworkError("LoopbackTransport is closed")
-        return await self._hub.queue_for(self.identity_hex).get()
+        frame: bytes = await self._hub.queue_for(self.identity_hex).get()
+        return frame
 
     async def close(self) -> None:
         self._closed = True
@@ -126,7 +128,8 @@ class LoopbackTransport(_LoopbackAnchorMixin):
         self._hub.publish_bundle(self.identity_hex, bundle)
 
     async def fetch_bundle(self, user_id_hex: str) -> Optional[bytes]:
-        return self._hub.fetch_bundle(user_id_hex.lower())
+        result: Optional[bytes] = self._hub.fetch_bundle(user_id_hex.lower())
+        return result
 
 
 class RelayTransport:
@@ -283,12 +286,14 @@ class LoopbackTransportV4(_LoopbackAnchorMixin):
         self._hub.publish_bundle(self.identity_hex, bundle)
 
     async def fetch_bundle(self, user_id_hex: str) -> Optional[bytes]:
-        return self._hub.fetch_bundle(user_id_hex)
+        result: Optional[bytes] = self._hub.fetch_bundle(user_id_hex)
+        return result
 
     async def fetch_bundle_with_token(
         self, user_id_hex: str, rate_token_hex: str
     ) -> Optional[bytes]:
-        return self._hub.fetch_bundle(user_id_hex)
+        result2: Optional[bytes] = self._hub.fetch_bundle(user_id_hex)
+        return result2
 
 
 class RelayTransportV4:

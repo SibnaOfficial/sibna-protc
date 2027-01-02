@@ -481,7 +481,14 @@ class Sibna:
             try:
                 res = push(seq)
                 if asyncio.iscoroutine(res):
-                    asyncio.create_task(res)
+
+                    async def _push_quiet(coro=res) -> None:
+                        try:
+                            await coro
+                        except Exception:
+                            pass  # anchor push is best-effort; fetch gates on load
+
+                    asyncio.create_task(_push_quiet())
             except RuntimeError:
                 pass  # no running loop (direct constructor use)
 
@@ -1147,7 +1154,9 @@ class Sibna:
     def _publishable_opks(self) -> list[Optional[X25519KeyPair]]:
         """Pool keys not yet consumed; SPK-only fallback when exhausted."""
         consumed = self._load_consumed_opks()
-        fresh = [opk for i, opk in enumerate(self._opks) if i not in consumed]
+        fresh: list[Optional[X25519KeyPair]] = [
+            opk for i, opk in enumerate(self._opks) if i not in consumed
+        ]
         return fresh or [None]
 
     def pop_receipts(self) -> list[tuple[str, bytes]]:

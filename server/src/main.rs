@@ -329,15 +329,15 @@ pub async fn run_server(
         .merge(protected)
         // RT-07: span carries method + path ONLY (no query string), so
         // capability tokens never reach request logs even at DEBUG.
-        .layer(
-            TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<axum::body::Body>| {
+        .layer(TraceLayer::new_for_http().make_span_with(
+            |req: &axum::http::Request<axum::body::Body>| {
                 tracing::debug_span!(
                     "request",
                     method = %req.method(),
                     path = %req.uri().path()
                 )
-            }),
-        )
+            },
+        ))
         .layer(RequestBodyLimitLayer::new(21 * 1024 * 1024)); // 21 MB to allow for large-test payloads
     if let Some(cors) = cors_layer {
         app = app.layer(cors);

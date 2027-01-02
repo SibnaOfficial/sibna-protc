@@ -46,15 +46,21 @@ def _lb(hub: LoopbackHubV4, seed: bytes) -> LoopbackTransportV4:
 async def _pair(**kw):
     hub = LoopbackHubV4()
     a_store, b_store = InMemorySessionStore(), InMemorySessionStore()
-    alice = await Sibna.create(seed=ALICE_SEED, transport=_lb(hub, ALICE_SEED), wire=4, store=a_store, **kw)
-    bob = await Sibna.create(seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, store=b_store, **kw)
+    alice = await Sibna.create(
+        seed=ALICE_SEED, transport=_lb(hub, ALICE_SEED), wire=4, store=a_store, **kw
+    )
+    bob = await Sibna.create(
+        seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, store=b_store, **kw
+    )
     return hub, alice, bob, a_store, b_store
 
 
 class TestRT01Impersonation:
     async def test_eve_cannot_impersonate_alice(self):
         hub = LoopbackHubV4()
-        alice = await Sibna.create(seed=ALICE_SEED, transport=_lb(hub, ALICE_SEED), wire=4, use_pq=False)
+        alice = await Sibna.create(
+            seed=ALICE_SEED, transport=_lb(hub, ALICE_SEED), wire=4, use_pq=False
+        )
         bob = await Sibna.create(seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, use_pq=False)
         eve = await Sibna.create(seed=EVE_SEED, transport=_lb(hub, EVE_SEED), wire=4, use_pq=False)
         try:
@@ -128,7 +134,9 @@ class TestRT02MalformedFramesDropped:
             from sibna.wire_v4 import SealedSenderPlaintext as _SSP
 
             resealed = seal_sender(
-                recipient_sealed_pub=bytes.fromhex(alice._peer_info[bob.identity_hex]["sealed_sender_pub"]),
+                recipient_sealed_pub=bytes.fromhex(
+                    alice._peer_info[bob.identity_hex]["sealed_sender_pub"]
+                ),
                 mailbox_token_raw=bytes.fromhex(env["mailbox_token"]),
                 message_id=bytes.fromhex(env["message_id"]),
                 payload=bytes(raw),
@@ -241,6 +249,7 @@ class TestSuspicionConcurrency:
     async def test_concurrent_receives_no_loss_or_duplication(self):
         hub, alice, bob, _, _ = await _pair(use_pq=False)
         try:
+
             async def _recv():
                 return (await bob.receive(timeout=10)).data
 

@@ -739,25 +739,55 @@ mod tests {
             sender_signing: [0x55; 32],
             expiry: 1_700_100_000,
         };
-        let sealed =
-            seal_sender(&recipient_pub, &token, &msg_id, payload, &plain, &signer, &recipient_ed)
-                .unwrap();
+        let sealed = seal_sender(
+            &recipient_pub,
+            &token,
+            &msg_id,
+            payload,
+            &plain,
+            &signer,
+            &recipient_ed,
+        )
+        .unwrap();
         let opened =
             open_sender(&sealed, &recipient, &token, &msg_id, payload, &recipient_ed).unwrap();
         assert_eq!(opened, plain);
         // Wrong recipient key and wrong AD both fail closed.
         assert!(open_sender(&sealed, &other, &token, &msg_id, payload, &recipient_ed).is_err());
-        assert!(open_sender(&sealed, &recipient, &token, &msg_id, b"other", &recipient_ed).is_err());
+        assert!(open_sender(
+            &sealed,
+            &recipient,
+            &token,
+            &msg_id,
+            b"other",
+            &recipient_ed
+        )
+        .is_err());
         // RT-01: a different signer claiming sender_ed must fail verification.
         let eve = SigningKey::from_bytes(&[0xEEu8; 32]);
         let forged = SealedSenderPlaintext {
             sender_x25519: [0x66; 32],
             ..plain.clone()
         };
-        let forged_box =
-            seal_sender(&recipient_pub, &token, &msg_id, payload, &forged, &eve, &recipient_ed)
-                .unwrap();
-        assert!(open_sender(&forged_box, &recipient, &token, &msg_id, payload, &recipient_ed).is_err());
+        let forged_box = seal_sender(
+            &recipient_pub,
+            &token,
+            &msg_id,
+            payload,
+            &forged,
+            &eve,
+            &recipient_ed,
+        )
+        .unwrap();
+        assert!(open_sender(
+            &forged_box,
+            &recipient,
+            &token,
+            &msg_id,
+            payload,
+            &recipient_ed
+        )
+        .is_err());
         // Binding is recipient-scoped: opening for another recipient fails.
         assert!(open_sender(&sealed, &recipient, &token, &msg_id, payload, &[0xCDu8; 32]).is_err());
     }

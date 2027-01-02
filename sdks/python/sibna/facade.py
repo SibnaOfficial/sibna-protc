@@ -98,6 +98,15 @@ _MSG_MAGIC = b"SIBMSG1\x00"
 _RECEIPT_MAGIC = b"SIBRECEIPT1\x00"
 _FRAG_MAGIC = b"SIBFRAG1\x00"
 
+# Fragmentation bounds (RT-04; WIRE_V4_SPECIFICATION §10)
+_MAX_FRAGMENTS_PER_MESSAGE = 1024
+_MAX_ASSEMBLED_BYTES = 64 * 1024 * 1024
+_MAX_CHUNK_BYTES = 1024 * 1024
+_MAX_CONCURRENT_FRAGMENTS_PER_PEER = 8
+_MAX_BUFFERED_BYTES_GLOBAL = 64 * 1024 * 1024
+_MAX_BUFFERED_BYTES_PER_PEER = 16 * 1024 * 1024
+_FRAGMENT_TTL_SECS = 120
+
 
 @dataclass(frozen=True)
 class ReceivedMessage:
@@ -202,6 +211,8 @@ class Sibna:
         self._pq_secret: Optional[bytes] = None
         self._pq_public: Optional[bytes] = None
         self._pending_pq_ct: dict[str, bytes] = {}
+        self._drop_stats: dict[str, int] = {}
+        self._drop_times: list[float] = []
         self._sessions: dict[str, Session] = {}
         self._closed = False
         self._own_bundle: Optional[PreKeyBundle] = None
@@ -442,7 +453,47 @@ class Sibna:
     def _drop_session(self, peer_hex: str) -> None:
         self._sessions.pop(peer_hex, None)
         self._profiles.pop(peer_hex, None)
+        self._clear_pending_pq(peer_hex)
         self._store.delete(peer_hex)
+
+    # ── RT-06 PQ recovery + RT-02 bounded drop accounting ───────────
+
+    def _set_pending_pq(self, peer_hex: str, pq_ct: bytes) -> None:
+        """Remember the KEM ciphertext until the peer confirms session
+        establishment (first valid inbound message or receipt). Persisted
+        (public ciphertext — not secret) so sender restarts keep recovery."""
+        self._pending_pq_ct[peer_hex] = pq_ct
+        self._store.save(f"pendingpq:{peer_hex}", pq_ct.hex().encode("ascii"))
+
+    def _clear_pending_pq(self, peer_hex: str) -> None:
+        self._pending_pq_ct.pop(peer_hex, None)
+        self._store.delete(f"pendingpq:{peer_hex}")
+
+    def _restore_pending_pq(self, peer_hex: str) -> Optional[bytes]:
+        if peer_hex in self._pending_pq_ct:
+            return self._pending_pq_ct[peer_hex]
+        raw = self._store.load(f"pendingpq:{peer_hex}")
+        if raw is None:
+            return None
+        ct = bytes.fromhex(raw.decode("ascii"))
+        self._pending_pq_ct[peer_hex] = ct
+        return ct
+
+    def _note_drop(self, reason: str) -> bool:
+        """Count a dropped frame. Returns True when the drop rate exceeds
+        the flood threshold (>100 drops in the last second) — callers
+        should then surface an error instead of looping forever."""
+        self._drop_stats[reason] = self._drop_stats.get(reason, 0) + 1
+        now = time.time()
+        self._drop_times.append(now)
+        cutoff = now - 1.0
+        self._drop_times = [t for t in self._drop_times if t >= cutoff]
+        return len(self._drop_times) > 100
+
+    def pop_drop_stats(self) -> dict[str, int]:
+        """Drain bounded drop counters (observability for RT-02)."""
+        stats, self._drop_stats = self._drop_stats, {}
+        return stats
 
     async def _fetch_peer_bundle(self, peer_hex: str) -> PreKeyBundle:
         fetch = getattr(self._directory, "fetch_bundle", None)
@@ -480,7 +531,7 @@ class Sibna:
         session._peer_id = bundle.identity_key  # same-package wiring
         session._role_is_initiator = True
         if result.pq_ciphertext is not None:
-            self._pending_pq_ct[peer_hex] = result.pq_ciphertext
+            self._set_pending_pq(peer_hex, result.pq_ciphertext)
         self._sessions[peer_hex] = session
         self._save_session(peer_hex, session)
         return session
@@ -524,7 +575,7 @@ class Sibna:
         session = await self._outbound_session(peer_hex)
         ciphertext = session.encrypt(_to_bytes(data), associated_data=_FACADE_AD)
         self._save_session(peer_hex, session)
-        pq_ct = self._pending_pq_ct.pop(peer_hex, None)
+        pq_ct = self._restore_pending_pq(peer_hex)  # RT-06: retained until peer confirms
         wire_payload = _wrap_pq(ciphertext, pq_ct) if pq_ct is not None else ciphertext
         envelope = make_signed_envelope(self._identity, peer_hex, wire_payload.hex())
         await self._transport.send_frame(json.dumps(envelope).encode("utf-8"))
@@ -548,22 +599,30 @@ class Sibna:
 
             session = self._load_session(peer_hex)
             if session is None:
-                session, plaintext = await self._establish_responder(peer_hex, ciphertext, pq_ct)
+                try:
+                    session, plaintext = await self._establish_responder(
+                        peer_hex, ciphertext, pq_ct
+                    )
+                except SibnaError:
+                    if self._note_drop("establish_failed"):
+                        raise SibnaError("receive flood: dropping too many invalid frames")
+                    continue  # RT-02: drop, don't crash the receive loop
                 self._save_session(peer_hex, session)
+                self._clear_pending_pq(peer_hex)  # RT-06: peer confirmed establishment
                 return ReceivedMessage(peer_id=peer_hex, data=plaintext)
             try:
                 plaintext = session.decrypt(ciphertext, associated_data=_FACADE_AD)
             except CryptoError as exc:
                 if "rekey" in str(exc):
                     self._drop_session(peer_hex)
-                    raise SibnaError(
-                        "Stored session cannot continue (DH rekey required "
-                        "and private scalar was not persisted — unencrypted "
-                        "store?); it has been discarded — the next send() "
-                        "will re-establish the session"
-                    ) from exc
-                raise
+                    if self._note_drop("rekey_discarded"):
+                        raise SibnaError("receive flood: dropping too many invalid frames")
+                    continue
+                if self._note_drop("decrypt_failed"):
+                    raise SibnaError("receive flood: dropping too many invalid frames")
+                continue
             self._save_session(peer_hex, session)
+            self._clear_pending_pq(peer_hex)
             return ReceivedMessage(peer_id=peer_hex, data=plaintext)
 
     # ── Wire v4 messaging ───────────────────────────────────────────
@@ -653,7 +712,7 @@ class Sibna:
         self._peer_info[peer_hex] = info
         self._store.save(f"peer:{peer_hex}:bundleinfo", json.dumps(info).encode("utf-8"))
         if result.pq_ciphertext is not None:
-            self._pending_pq_ct[peer_hex] = result.pq_ciphertext
+            self._set_pending_pq(peer_hex, result.pq_ciphertext)
         self._sessions[peer_hex] = session
         self._save_session(peer_hex, session)
         return session
@@ -705,14 +764,22 @@ class Sibna:
             "ts": 0,
             "compressed": False,
         }
-        pq_ct = self._pending_pq_ct.pop(peer_hex, None)
+        pq_ct = self._restore_pending_pq(peer_hex)  # RT-06: retained until peer confirms
         if pq_ct is not None:
             envelope["kem_ct_hex"] = pq_ct.hex()
         await self._transport.send_frame(json.dumps(envelope).encode("utf-8"))
 
     async def _send_v4(self, peer_hex: str, data: Any) -> None:
         raw = _to_bytes(data)
+        if len(raw) > _MAX_ASSEMBLED_BYTES:
+            raise ValidationError("message exceeds maximum assembled size (64 MiB)")
         if len(raw) > self._fragment_threshold:
+            n_chunks = -(-len(raw) // self._fragment_threshold)
+            if n_chunks > _MAX_FRAGMENTS_PER_MESSAGE:
+                raise ValidationError(
+                    "message would exceed maximum fragment count; "
+                    "increase fragment_threshold or reduce payload"
+                )
             msg_id = random_bytes(16)
             chunk_size = self._fragment_threshold
             chunks = [raw[i : i + chunk_size] for i in range(0, len(raw), chunk_size)]
@@ -844,10 +911,9 @@ class Sibna:
                     plaintext = pt_try
                     break
                 if established is None:
-                    raise SibnaError(
-                        "Could not establish v4 responder session "
-                        f"(profile={profile:#x}, pq_ct={pq_ct is not None})"
-                    ) from last_error
+                    if self._note_drop("establish_failed"):
+                        raise SibnaError("receive flood: dropping too many invalid frames")
+                    continue  # RT-02: drop invalid/unestablishable frames
                 session = established
                 self._sessions[peer_hex] = session
             else:
@@ -858,13 +924,15 @@ class Sibna:
                 except CryptoError as exc:
                     if "rekey" in str(exc):
                         self._drop_session(peer_hex)
-                        raise SibnaError(
-                            "Stored v4 session cannot continue (DH rekey "
-                            "required; scalar not persisted?) — discarded"
-                        ) from exc
-                    raise
+                        if self._note_drop("rekey_discarded"):
+                            raise SibnaError("receive flood: dropping too many invalid frames")
+                        continue
+                    if self._note_drop("decrypt_failed"):
+                        raise SibnaError("receive flood: dropping too many invalid frames")
+                    continue
 
             self._save_session(peer_hex, session)
+            self._clear_pending_pq(peer_hex)  # RT-06: peer confirmed establishment
 
             body = plaintext
             if profile & FEATURE_PADDING:
@@ -876,16 +944,67 @@ class Sibna:
                 continue
             if body.startswith(_FRAG_MAGIC):
                 moff = len(_FRAG_MAGIC)
+                if len(body) < moff + 20:
+                    if self._note_drop("frag_malformed"):
+                        raise SibnaError("receive flood: dropping too many invalid frames")
+                    continue
                 frag_id = body[moff : moff + 16]
                 idx = struct.unpack("<H", body[moff + 16 : moff + 18])[0]
                 total = struct.unpack("<H", body[moff + 18 : moff + 20])[0]
                 chunk = body[moff + 20 :]
-                buf = self._fragments.setdefault((peer_hex, frag_id), {"total": total, "parts": {}})
-                buf["parts"][idx] = chunk
-                if len(buf["parts"]) < total:
+                # RT-04 bounds (all enforced before buffering):
+                now_f = time.time()
+                expired = [
+                    k
+                    for k, v in self._fragments.items()
+                    if now_f - v["created"] > _FRAGMENT_TTL_SECS
+                ]
+                for k in expired:
+                    del self._fragments[k]
+                peer_sets = [v for (p, _), v in self._fragments.items() if p == peer_hex]
+                peer_bytes_now = sum(v["bytes"] for v in peer_sets)
+                global_bytes_now = sum(v["bytes"] for v in self._fragments.values())
+                valid = (
+                    1 <= total <= _MAX_FRAGMENTS_PER_MESSAGE
+                    and idx < total
+                    and len(chunk) <= _MAX_CHUNK_BYTES
+                    and peer_bytes_now + len(chunk) <= _MAX_BUFFERED_BYTES_PER_PEER
+                    and global_bytes_now + len(chunk) <= _MAX_BUFFERED_BYTES_GLOBAL
+                )
+                key = (peer_hex, frag_id)
+                existing = self._fragments.get(key)
+                if existing is not None and existing["total"] != total:
+                    valid = False  # contradictory reassembly context
+                if (
+                    valid
+                    and existing is None
+                    and len(peer_sets) >= _MAX_CONCURRENT_FRAGMENTS_PER_PEER
+                ):
+                    valid = False
+                if not valid:
+                    if self._note_drop("frag_violation"):
+                        raise SibnaError("receive flood: dropping too many invalid frames")
                     continue
-                data = b"".join(buf["parts"][i] for i in range(total))
-                del self._fragments[(peer_hex, frag_id)]
+                if existing is None:
+                    existing = {
+                        "total": total,
+                        "parts": {},
+                        "created": time.time(),
+                        "bytes": 0,
+                    }
+                    self._fragments[key] = existing
+                if idx in existing["parts"]:
+                    if existing["parts"][idx] != chunk:
+                        if self._note_drop("frag_conflict"):
+                            raise SibnaError("receive flood: dropping too many invalid frames")
+                        continue  # conflicting duplicate: keep first, drop new
+                    continue  # exact duplicate: ignore
+                existing["parts"][idx] = chunk
+                existing["bytes"] += len(chunk)
+                if len(existing["parts"]) < total:
+                    continue
+                data = b"".join(existing["parts"][i] for i in range(total))
+                del self._fragments[key]
                 asyncio.create_task(self._send_receipt_v4(peer_hex, message_id))
                 return ReceivedMessage(peer_id=peer_hex, data=data)
             if body.startswith(_MSG_MAGIC):

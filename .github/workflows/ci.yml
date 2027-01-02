@@ -367,7 +367,7 @@ jobs:
           cd core
           for target in fuzz_crypto_encrypt fuzz_ratchet_decrypt fuzz_handshake_x3dh fuzz_padding fuzz_wire_v4_bundle fuzz_wire_v4_sealed fuzz_wire_v4_header; do
             echo "=== Running $target ==="
-            if timeout 120 cargo fuzz run $target -- -max_total_time=20 -runs=0; then
+            if timeout 120 cargo fuzz run $target -- -max_total_time=30 -runs=-1; then
               echo "=== $target completed ==="
             else
               exit_code=$?

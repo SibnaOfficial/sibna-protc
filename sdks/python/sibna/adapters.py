@@ -185,7 +185,22 @@ class RelayTransport:
         if not getattr(self, "_anchor_registered", False):
             await self.client.register_storage_device(0)
             self._anchor_registered = True
-        await self.client.push_storage_anchor(0, seq)
+        # Direct push (client.push_storage_anchor re-registers every call,
+        # doubling protected-route traffic against the IP burst limit);
+        # one retry on 429.
+        assert self.client.identity is not None
+        payload = {
+            "user_id": self.client.identity.public_key_hex,
+            "device_id": 0,
+            "sequence_number": seq,
+        }
+        try:
+            await self.client._request("POST", "/v1/storage/anchor", payload=payload, auth=True)
+        except NetworkError as exc:
+            if exc.status_code != 429:
+                raise
+            await asyncio.sleep(0.6)
+            await self.client._request("POST", "/v1/storage/anchor", payload=payload, auth=True)
 
     async def anchor_fetch(self) -> Optional[int]:
         return await self.client.fetch_storage_anchor(0)
@@ -373,7 +388,22 @@ class RelayTransportV4:
         if not getattr(self, "_anchor_registered", False):
             await self.client.register_storage_device(0)
             self._anchor_registered = True
-        await self.client.push_storage_anchor(0, seq)
+        # Direct push (client.push_storage_anchor re-registers every call,
+        # doubling protected-route traffic against the IP burst limit);
+        # one retry on 429.
+        assert self.client.identity is not None
+        payload = {
+            "user_id": self.client.identity.public_key_hex,
+            "device_id": 0,
+            "sequence_number": seq,
+        }
+        try:
+            await self.client._request("POST", "/v1/storage/anchor", payload=payload, auth=True)
+        except NetworkError as exc:
+            if exc.status_code != 429:
+                raise
+            await asyncio.sleep(0.6)
+            await self.client._request("POST", "/v1/storage/anchor", payload=payload, auth=True)
 
     async def anchor_fetch(self) -> Optional[int]:
         return await self.client.fetch_storage_anchor(0)

@@ -88,11 +88,15 @@ class TestBundleV4:
 
 
 class TestSealedSender:
-    def test_roundtrip(self):
+    def test_roundtrip_and_forgery_rejected(self):
+        from sibna.crypto import Ed25519KeyPair
+
         sealed = X25519KeyPair.generate()
         token = bytes(32)
+        recipient_ed = bytes([9] * 32)
+        signer = Ed25519KeyPair()
         plain = SealedSenderPlaintext(
-            sender_ed=bytes([1] * 32),
+            sender_ed=signer.public_key,
             sender_x25519=bytes([2] * 32),
             sender_device=0,
             sender_signing=bytes([3] * 32),
@@ -104,6 +108,8 @@ class TestSealedSender:
             message_id=bytes(16),
             payload=b"ct",
             plain=plain,
+            signer_ed=signer,
+            recipient_ed=recipient_ed,
         )
         opened = open_sender(
             box=box,
@@ -111,6 +117,7 @@ class TestSealedSender:
             mailbox_token_raw=token,
             message_id=bytes(16),
             payload=b"ct",
+            recipient_ed=recipient_ed,
         )
         assert opened == plain
         with pytest.raises(Exception):
@@ -120,6 +127,34 @@ class TestSealedSender:
                 mailbox_token_raw=token,
                 message_id=bytes(16),
                 payload=b"tampered",
+                recipient_ed=recipient_ed,
+            )
+        # RT-01: a different signer claiming sender_ed must fail verification.
+        eve = Ed25519KeyPair()
+        forged_plain = SealedSenderPlaintext(
+            sender_ed=signer.public_key,
+            sender_x25519=bytes([8] * 32),
+            sender_device=0,
+            sender_signing=bytes([3] * 32),
+            expiry=9_999_999_999,
+        )
+        forged = seal_sender(
+            recipient_sealed_pub=sealed.public_key,
+            mailbox_token_raw=token,
+            message_id=bytes(16),
+            payload=b"ct",
+            plain=forged_plain,
+            signer_ed=eve,
+            recipient_ed=recipient_ed,
+        )
+        with pytest.raises(Exception):
+            open_sender(
+                box=forged,
+                recipient_sealed_priv=sealed,
+                mailbox_token_raw=token,
+                message_id=bytes(16),
+                payload=b"ct",
+                recipient_ed=recipient_ed,
             )
 
 

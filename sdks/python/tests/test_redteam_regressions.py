@@ -85,6 +85,8 @@ class TestRT01Impersonation:
                     sender_signing=bytes.fromhex(alice.identity_hex),
                     expiry=int(time.time()) + 3600,
                 ),
+                signer_ed=eve._ed,  # Eve cannot produce Alice's signature
+                recipient_ed=bytes.fromhex(bob.identity_hex),
             )
             env = {
                 "v": 4,
@@ -137,6 +139,8 @@ class TestRT02MalformedFramesDropped:
                     sender_signing=bytes.fromhex(alice.identity_hex),
                     expiry=int(time.time()) + 3600,
                 ),
+                signer_ed=alice._ed,
+                recipient_ed=bytes.fromhex(bob.identity_hex),
             )
             env["sealed_sender"] = resealed.to_json()
             await q.put(json.dumps(env).encode())

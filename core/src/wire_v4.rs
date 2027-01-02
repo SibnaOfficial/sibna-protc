@@ -358,13 +358,34 @@ fn sealed_ad(mailbox_token: &[u8; 32], message_id: &[u8; 16], payload: &[u8]) ->
     ad
 }
 
+/// Domain-separated identity binding signed inside the sealed box (RT-01):
+/// `Sign(sender_ed_key, domain || fields || recipient_ed)`. This proves the
+/// claimed Ed25519 identity owns the X25519 key in the same box — without
+/// it anyone could seal a box claiming another sender (P-AB RT-01).
+pub const SEALED_BIND_DOMAIN_V4: &[u8] = b"SibnaSealedBindV4\x00";
+
+fn sealed_bind_bytes(plain: &SealedSenderPlaintext, recipient_ed: &[u8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(SEALED_BIND_DOMAIN_V4.len() + 108 + 32);
+    out.extend_from_slice(SEALED_BIND_DOMAIN_V4);
+    out.extend_from_slice(&plain.sender_ed);
+    out.extend_from_slice(&plain.sender_x25519);
+    out.extend_from_slice(&plain.sender_device.to_le_bytes());
+    out.extend_from_slice(&plain.sender_signing);
+    out.extend_from_slice(&plain.expiry.to_le_bytes());
+    out.extend_from_slice(recipient_ed);
+    out
+}
+
 pub fn seal_sender(
     recipient_sealed_pub: &[u8; 32],
     mailbox_token: &[u8; 32],
     message_id: &[u8; 16],
     payload: &[u8],
     plain: &SealedSenderPlaintext,
+    signer: &SigningKey,
+    recipient_ed: &[u8; 32],
 ) -> ProtocolResult<SealedSenderBox> {
+    use ed25519_dalek::Signer;
     use rand_core::{OsRng, RngCore};
     let eph = StaticSecret::random_from_rng(OsRng);
     let eph_pub = PublicKey::from(&eph).to_bytes();
@@ -374,12 +395,15 @@ pub fn seal_sender(
     let mut nonce = [0u8; 12];
     OsRng.fill_bytes(&mut nonce);
 
-    let mut pt = Vec::with_capacity(32 + 32 + 4 + 32 + 8);
+    let mut pt = Vec::with_capacity(32 + 32 + 4 + 32 + 8 + 64);
     pt.extend_from_slice(&plain.sender_ed);
     pt.extend_from_slice(&plain.sender_x25519);
     pt.extend_from_slice(&plain.sender_device.to_le_bytes());
     pt.extend_from_slice(&plain.sender_signing);
     pt.extend_from_slice(&plain.expiry.to_le_bytes());
+    // RT-01: Ed25519 identity-binding signature (verified on open).
+    let bind_msg = sealed_bind_bytes(plain, recipient_ed);
+    pt.extend_from_slice(&signer.sign(&bind_msg).to_bytes());
 
     let ad = sealed_ad(mailbox_token, message_id, payload);
     let ct = cipher
@@ -397,6 +421,7 @@ pub fn open_sender(
     mailbox_token: &[u8; 32],
     message_id: &[u8; 16],
     payload: &[u8],
+    recipient_ed: &[u8; 32],
 ) -> ProtocolResult<SealedSenderPlaintext> {
     let shared = recipient_sealed_priv.diffie_hellman(&PublicKey::from(sealed.eph_pub));
     let key = sealed_key(shared.as_bytes())?;
@@ -411,7 +436,7 @@ pub fn open_sender(
             },
         )
         .map_err(|_| ProtocolError::DecryptionFailed)?;
-    if pt.len() != 32 + 32 + 4 + 32 + 8 {
+    if pt.len() != 32 + 32 + 4 + 32 + 8 + 64 {
         return Err(err_invalid());
     }
     let mut sender_ed = [0u8; 32];
@@ -422,13 +447,21 @@ pub fn open_sender(
     let mut sender_signing = [0u8; 32];
     sender_signing.copy_from_slice(&pt[68..100]);
     let expiry = u64::from_le_bytes(pt[100..108].try_into().map_err(|_| err_invalid())?);
-    Ok(SealedSenderPlaintext {
+    let mut bind_sig = [0u8; 64];
+    bind_sig.copy_from_slice(&pt[108..172]);
+    let plain = SealedSenderPlaintext {
         sender_ed,
         sender_x25519,
         sender_device,
         sender_signing,
         expiry,
-    })
+    };
+    // RT-01: the Ed25519 identity must prove ownership of the claimed
+    // X25519 key for THIS recipient (context binding prevents replay of
+    // the proof to another recipient/session).
+    let bind_msg = sealed_bind_bytes(&plain, recipient_ed);
+    verify_ed(&plain.sender_ed, &bind_msg, &bind_sig)?;
+    Ok(plain)
 }
 
 // --- Mailbox tokens ----------------------------------------------------------
@@ -697,19 +730,36 @@ mod tests {
         let token = [0x11u8; 32];
         let msg_id = [0x22u8; 16];
         let payload = b"ratchet-ciphertext-bytes";
+        let recipient_ed = [0xABu8; 32];
+        let signer = SigningKey::from_bytes(&[0x33u8; 32]);
         let plain = SealedSenderPlaintext {
-            sender_ed: [0x33; 32],
+            sender_ed: signer.verifying_key().to_bytes(),
             sender_x25519: [0x44; 32],
             sender_device: 3,
             sender_signing: [0x55; 32],
             expiry: 1_700_100_000,
         };
-        let sealed = seal_sender(&recipient_pub, &token, &msg_id, payload, &plain).unwrap();
-        let opened = open_sender(&sealed, &recipient, &token, &msg_id, payload).unwrap();
+        let sealed =
+            seal_sender(&recipient_pub, &token, &msg_id, payload, &plain, &signer, &recipient_ed)
+                .unwrap();
+        let opened =
+            open_sender(&sealed, &recipient, &token, &msg_id, payload, &recipient_ed).unwrap();
         assert_eq!(opened, plain);
         // Wrong recipient key and wrong AD both fail closed.
-        assert!(open_sender(&sealed, &other, &token, &msg_id, payload).is_err());
-        assert!(open_sender(&sealed, &recipient, &token, &msg_id, b"other").is_err());
+        assert!(open_sender(&sealed, &other, &token, &msg_id, payload, &recipient_ed).is_err());
+        assert!(open_sender(&sealed, &recipient, &token, &msg_id, b"other", &recipient_ed).is_err());
+        // RT-01: a different signer claiming sender_ed must fail verification.
+        let eve = SigningKey::from_bytes(&[0xEEu8; 32]);
+        let forged = SealedSenderPlaintext {
+            sender_x25519: [0x66; 32],
+            ..plain.clone()
+        };
+        let forged_box =
+            seal_sender(&recipient_pub, &token, &msg_id, payload, &forged, &eve, &recipient_ed)
+                .unwrap();
+        assert!(open_sender(&forged_box, &recipient, &token, &msg_id, payload, &recipient_ed).is_err());
+        // Binding is recipient-scoped: opening for another recipient fails.
+        assert!(open_sender(&sealed, &recipient, &token, &msg_id, payload, &[0xCDu8; 32]).is_err());
     }
 
     #[test]

@@ -107,11 +107,15 @@ shared = X25519(eph_priv, sealed_pub_B)
 key    = HKDF(shared, salt="SibnaSealedV4", info="SibnaSealedSenderV4", 32)
 pt     = sender_ed(32) || sender_x25519(32) || sender_device(u32LE)
          || sender_signing_pk(32) || expiry_unix(u64LE = now + 7d)
+         || bind_sig(64)  [RT-01 fix: Ed25519 signature by sender_ed over
+         "SibnaSealedBindV4\0" || pt[0:108] || recipient_ed(32)]
 AD     = mailbox_token(32) || message_id(16) || SHA256(payload_bytes)
 sealed = {eph_pub, nonce(12), ct = ChaCha20Poly1305(key, pt, AD)}
 ```
 
-Recipient: derive key with its sealed private key, verify AEAD, check
+Recipient: derive key with its sealed private key, verify AEAD, **verify
+bind_sig with the claimed `sender_ed` over the recipient-bound message**
+(no valid signature → drop; this is what prevents impersonation), check
 expiry window (≤300 s future, ≤7 d past), then bind `sender_ed` to the
 session peer (mismatch → drop). Forward secrecy: ephemeral per message;
 sealed private keys rotate with prekeys and old ones are deleted after the

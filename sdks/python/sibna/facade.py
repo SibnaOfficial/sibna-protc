@@ -691,6 +691,8 @@ class Sibna:
                 sender_signing=self._ed.public_key,
                 expiry=int(time.time()) + 7 * 86400,
             ),
+            signer_ed=self._ed,
+            recipient_ed=bytes.fromhex(peer_hex),
         )
         envelope = {
             "v": 4,
@@ -782,12 +784,13 @@ class Sibna:
                     mailbox_token_raw=mailbox_token_raw,
                     message_id=message_id,
                     payload=ciphertext,
+                    recipient_ed=self._ed.public_key,
                 )
             except Exception:
-                continue  # fail closed: cannot open sealed sender -> drop
+                continue  # fail closed: cannot open/verify sealed sender -> drop
             now = int(time.time())
-            if sealed_plain.expiry < now:
-                continue  # expired sealed metadata
+            if sealed_plain.expiry < now or sealed_plain.expiry > now + 7 * 86400 + 300:
+                continue  # expired/out-of-window sealed metadata (bounded window)
             peer_hex = sealed_plain.sender_ed.hex()
             self._known_peers.add(peer_hex)
 

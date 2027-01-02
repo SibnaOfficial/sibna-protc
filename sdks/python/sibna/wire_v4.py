@@ -311,6 +311,21 @@ def _sealed_ad(mailbox_token_raw: bytes, message_id: bytes, payload: bytes) -> b
     return mailbox_token_raw + message_id + hashlib.sha256(payload).digest()
 
 
+SEALED_BIND_DOMAIN_V4 = b"SibnaSealedBindV4\x00"
+
+
+def _sealed_bind_bytes(plain: SealedSenderPlaintext, recipient_ed: bytes) -> bytes:
+    return (
+        SEALED_BIND_DOMAIN_V4
+        + plain.sender_ed
+        + plain.sender_x25519
+        + struct.pack("<I", plain.sender_device)
+        + plain.sender_signing
+        + struct.pack("<Q", plain.expiry)
+        + recipient_ed
+    )
+
+
 def seal_sender(
     *,
     recipient_sealed_pub: bytes,
@@ -318,6 +333,8 @@ def seal_sender(
     message_id: bytes,
     payload: bytes,
     plain: SealedSenderPlaintext,
+    signer_ed: Ed25519KeyPair,
+    recipient_ed: bytes,
 ) -> SealedSenderBox:
     eph = X25519KeyPair.generate()
     shared = eph.dh(recipient_sealed_pub)
@@ -329,6 +346,10 @@ def seal_sender(
         + plain.sender_signing
         + struct.pack("<Q", plain.expiry)
     )
+    # RT-01: Ed25519 identity-binding signature (verified on open). Binds
+    # the claimed Ed25519 identity to the X25519 session key for THIS
+    # recipient; without it anyone could seal a box claiming another sender.
+    pt += signer_ed.sign(_sealed_bind_bytes(plain, recipient_ed))
     ad = _sealed_ad(mailbox_token_raw, message_id, payload)
     blob = chacha20_poly1305_encrypt(key, pt, ad, random_bytes(C.NONCE_LENGTH))
     return SealedSenderBox(eph_pub=eph.public_key, nonce=blob[:12], ct=blob[12:])
@@ -341,20 +362,28 @@ def open_sender(
     mailbox_token_raw: bytes,
     message_id: bytes,
     payload: bytes,
+    recipient_ed: bytes,
 ) -> SealedSenderPlaintext:
     shared = recipient_sealed_priv.dh(box.eph_pub)
     key = _sealed_key(shared)
     ad = _sealed_ad(mailbox_token_raw, message_id, payload)
     pt = chacha20_poly1305_decrypt(key, box.nonce + box.ct, ad)
-    if len(pt) != 108:
+    if len(pt) != 172:
         raise CryptoError("invalid sealed sender plaintext length")
-    return SealedSenderPlaintext(
+    plain = SealedSenderPlaintext(
         sender_ed=pt[0:32],
         sender_x25519=pt[32:64],
         sender_device=struct.unpack("<I", pt[64:68])[0],
         sender_signing=pt[68:100],
         expiry=struct.unpack("<Q", pt[100:108])[0],
     )
+    # RT-01: claimed identity must prove ownership of the claimed X25519
+    # key for this recipient (context binding prevents proof replay).
+    if not Ed25519KeyPair.verify_with_key(
+        plain.sender_ed, _sealed_bind_bytes(plain, recipient_ed), pt[108:172]
+    ):
+        raise CryptoError("sealed sender identity binding signature invalid")
+    return plain
 
 
 # ─── Mailbox + rate tokens ──────────────────────────────────────────────────

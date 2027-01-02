@@ -190,6 +190,8 @@ async fn v4_end_to_end_mailbox_flow_and_server_view() {
             sender_signing: alice_ed,
             expiry: now + 3600,
         },
+        &alice_signing,
+        &bob_ed,
     )
     .unwrap();
     let envelope = EnvelopeV4 {
@@ -258,6 +260,7 @@ async fn v4_end_to_end_mailbox_flow_and_server_view() {
         &token,
         &message_id,
         payload,
+        &bob_ed,
     )
     .unwrap();
     assert_eq!(opened.sender_ed, alice_ed);

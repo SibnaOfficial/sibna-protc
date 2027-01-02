@@ -29,9 +29,9 @@
 //!
 //! The type is `!Clone` to make accidental duplication hard.
 
-#[cfg(unix)]
+#[cfg(all(unix, not(miri)))]
 use libc::{mlock, munlock};
-#[cfg(windows)]
+#[cfg(all(windows, not(miri)))]
 use windows_sys::Win32::System::Memory::{VirtualLock, VirtualUnlock};
 
 use zeroize::Zeroize;

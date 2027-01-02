@@ -399,7 +399,9 @@ jobs:
       - name: Install Kani
         run: |
           cargo install --locked kani-verifier
-          cargo kani --setup
+          # Newer kani-verifier uses a `setup` subcommand (the old --setup
+          # flag errors out); try it, then fall back to the legacy flag.
+          cargo kani setup || cargo kani --setup || true
       - name: Run Kani harnesses
         shell: bash
         run: |

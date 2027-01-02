@@ -4,4 +4,4 @@
 # because newer rustc versions changed SIMD diagnostic items that
 # kani 0.69's models also define.
 [toolchain]
-channel = "beta-2026-12-22"
+channel = "nightly-2026-11-18"

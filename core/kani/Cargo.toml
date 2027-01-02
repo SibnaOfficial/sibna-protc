@@ -10,7 +10,10 @@ edition = "2021"
 # The `kani` library crate is not published to crates.io at tool-matching
 # versions (only 0.0.x placeholders exist there — the old "0.67.0"
 # requirement never resolved). Depend on the matching git tag instead.
-kani = { git = "https://github.com/model-checking/kani", tag = "kani-0.69.0" }
+# Pinned to the post-0.69 toolchain-upgrade commit: the 0.69.0 release's
+# library fails to compile with its own pinned toolchain (duplicate
+# SIMD diagnostic item); main@969f464 carries the updated toolchain pin.
+kani = { git = "https://github.com/model-checking/kani", rev = "969f4648980a8e66cd0ca32fd3e714a55ac32cef" }
 sibna-core = { path = "..", features = ["pqc", "argon2", "std"] }
 x25519-dalek = { version = "2.0.1", features = ["reusable_secrets", "static_secrets", "zeroize"] }
 

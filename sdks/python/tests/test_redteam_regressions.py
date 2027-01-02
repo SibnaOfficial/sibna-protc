@@ -1,0 +1,233 @@
+"""
+P-AB Security Remediation — regression tests for P_AB_RED_TEAM_REPORT.md.
+
+These tests encode the SECURE expected behavior. On the vulnerable HEAD
+(4b6ec41) they FAIL (that is the reproduction evidence); each fix commit
+in P-AB turns its corresponding test green. Do not weaken assertions to
+make them pass — fix the implementation instead.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import time
+
+import pytest
+
+from sibna import (
+    InMemorySessionStore,
+    LoopbackHubV4,
+    LoopbackTransportV4,
+    Sibna,
+    derive_identity_keys,
+)
+from sibna.errors import SibnaError
+from sibna.padding import PaddingMode, pad_message
+from sibna.wire_v4 import (
+    BundleV4,
+    SealedSenderPlaintext,
+    pad_to_bucket,
+    seal_sender,
+    v4_associated_data,
+)
+
+ALICE_SEED = bytes.fromhex("a1" * 32)
+BOB_SEED = bytes.fromhex("b2" * 32)
+EVE_SEED = bytes.fromhex("e5" * 32)
+
+
+def _lb(hub: LoopbackHubV4, seed: bytes) -> LoopbackTransportV4:
+    ed, _ = derive_identity_keys(seed)
+    return LoopbackTransportV4(hub, ed.public_key.hex())
+
+
+async def _pair(**kw):
+    hub = LoopbackHubV4()
+    a_store, b_store = InMemorySessionStore(), InMemorySessionStore()
+    alice = await Sibna.create(seed=ALICE_SEED, transport=_lb(hub, ALICE_SEED), wire=4, store=a_store, **kw)
+    bob = await Sibna.create(seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, store=b_store, **kw)
+    return hub, alice, bob, a_store, b_store
+
+
+class TestRT01Impersonation:
+    async def test_eve_cannot_impersonate_alice(self):
+        hub = LoopbackHubV4()
+        alice = await Sibna.create(seed=ALICE_SEED, transport=_lb(hub, ALICE_SEED), wire=4, use_pq=False)
+        bob = await Sibna.create(seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, use_pq=False)
+        eve = await Sibna.create(seed=EVE_SEED, transport=_lb(hub, EVE_SEED), wire=4, use_pq=False)
+        try:
+            session = await eve._outbound_session_v4(bob.identity_hex)
+            info = await eve._peer_info_v4(bob.identity_hex)
+            profile = eve._profiles[bob.identity_hex]
+            ad_forged = v4_associated_data(
+                bytes.fromhex(alice.identity_hex), bytes.fromhex(bob.identity_hex), profile
+            )
+            from sibna.facade import _MSG_MAGIC
+
+            framed = _MSG_MAGIC + b"\x00" + b"eve says hi, signed alice"
+            ct = session.encrypt(
+                pad_to_bucket(pad_message(framed, PaddingMode.Standard)), associated_data=ad_forged
+            )
+            eve._save_session(bob.identity_hex, session)
+            message_id = bytes([0xEE] * 16)
+            token_raw = bytes.fromhex(info["mailbox_token"])
+            sealed = seal_sender(
+                recipient_sealed_pub=bytes.fromhex(info["sealed_sender_pub"]),
+                mailbox_token_raw=token_raw,
+                message_id=message_id,
+                payload=ct,
+                plain=SealedSenderPlaintext(
+                    sender_ed=bytes.fromhex(alice.identity_hex),  # claimed victim
+                    sender_x25519=eve._x.public_key,  # actual session key: eve's
+                    sender_device=0,
+                    sender_signing=bytes.fromhex(alice.identity_hex),
+                    expiry=int(time.time()) + 3600,
+                ),
+            )
+            env = {
+                "v": 4,
+                "mailbox_token": token_raw.hex(),
+                "message_id": message_id.hex(),
+                "payload_hex": ct.hex(),
+                "sealed_sender": sealed.to_json(),
+                "rate_token": "00" * 32,
+                "profile": profile,
+                "ts": 0,
+                "compressed": False,
+            }
+            await eve._transport.send_frame(json.dumps(env).encode())
+            with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                await bob.receive(timeout=2)
+        finally:
+            await alice.close()
+            await bob.close()
+            await eve.close()
+
+
+class TestRT02MalformedFramesDropped:
+    async def test_garbage_frame_does_not_crash_receive(self):
+        hub, alice, bob, _, _ = await _pair(use_pq=False)
+        try:
+            await alice.send(bob.identity_hex, b"first")
+            assert (await bob.receive(timeout=5)).data == b"first"
+            # Inject a tampered frame RE-SEALED by the attacker (sealing is
+            # unauthenticated encryption to the recipient's public key, so
+            # anyone can produce a valid sealed box — RT-01's lesson), such
+            # that only the ratchet decrypt fails.
+            await alice.send(bob.identity_hex, b"victim-frame")
+            q = bob._transport._queue
+            frame = q.get_nowait()
+            env = json.loads(frame)
+            raw = bytearray(bytes.fromhex(env["payload_hex"]))
+            raw[100] ^= 0xFF
+            env["payload_hex"] = bytes(raw).hex()
+            from sibna.wire_v4 import SealedSenderPlaintext as _SSP
+
+            resealed = seal_sender(
+                recipient_sealed_pub=bytes.fromhex(alice._peer_info[bob.identity_hex]["sealed_sender_pub"]),
+                mailbox_token_raw=bytes.fromhex(env["mailbox_token"]),
+                message_id=bytes.fromhex(env["message_id"]),
+                payload=bytes(raw),
+                plain=_SSP(
+                    sender_ed=bytes.fromhex(alice.identity_hex),
+                    sender_x25519=alice._x.public_key,
+                    sender_device=0,
+                    sender_signing=bytes.fromhex(alice.identity_hex),
+                    expiry=int(time.time()) + 3600,
+                ),
+            )
+            env["sealed_sender"] = resealed.to_json()
+            await q.put(json.dumps(env).encode())
+            # Next genuine message must still be delivered (garbage dropped).
+            await alice.send(bob.identity_hex, b"second-genuine")
+            msg = await bob.receive(timeout=5)
+            assert msg.data == b"second-genuine"
+        finally:
+            await alice.close()
+            await bob.close()
+
+
+class TestRT03Rollback:
+    async def test_rollback_replay_detected(self):
+        hub, alice, bob, _, b_store = await _pair(use_pq=False)
+        q = bob._transport._queue
+        try:
+            await alice.send(bob.identity_hex, b"m1")
+            f1 = q.get_nowait()
+            await q.put(f1)
+            assert (await bob.receive(timeout=5)).data == b"m1"
+            snap = copy.deepcopy(b_store._data)  # backup after m1
+            await alice.send(bob.identity_hex, b"m2")
+            f2 = q.get_nowait()
+            await q.put(f2)
+            assert (await bob.receive(timeout=5)).data == b"m2"
+            # Attacker restores the older backup and replays m2's frame.
+            b_store._data = copy.deepcopy(snap)
+            bob._sessions.clear()
+            await q.put(f2)
+            with pytest.raises(SibnaError):
+                await bob.receive(timeout=3)
+        finally:
+            await alice.close()
+            await bob.close()
+
+
+class TestRT04FragmentBounds:
+    async def test_fragment_buffers_bounded(self):
+        hub, alice, bob, _, _ = await _pair(use_pq=False)
+        try:
+            import sibna.facade as facade_mod
+
+            for i in range(40):
+                framed = (
+                    facade_mod._FRAG_MAGIC
+                    + bytes([i] * 16)
+                    + (0).to_bytes(2, "little")
+                    + (65000).to_bytes(2, "little")
+                    + b"y" * 4096
+                )
+                await alice._send_inner_v4(bob.identity_hex, framed)
+            with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                await bob.receive(timeout=3)
+            assert len(bob._fragments) <= 8, f"unbounded fragment sets: {len(bob._fragments)}"
+        finally:
+            await alice.close()
+            await bob.close()
+
+
+class TestRT05OpkNotRepublished:
+    async def test_consumed_opk_not_republished_after_recreate(self):
+        hub, alice, bob, _, b_store = await _pair(use_pq=False)
+        try:
+            opk_before = BundleV4.from_bytes(hub.fetch_bundle(bob.identity_hex)).onetime_prekey
+            await alice.send(bob.identity_hex, b"consume")
+            assert (await bob.receive(timeout=5)).data == b"consume"
+            await bob.close()
+            # Recreate bob: consumed OPK must not be republished.
+            bob2 = await Sibna.create(
+                seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, use_pq=False, store=b_store
+            )
+            try:
+                opk_after = BundleV4.from_bytes(hub.fetch_bundle(bob2.identity_hex)).onetime_prekey
+                assert opk_after != opk_before
+            finally:
+                await bob2.close()
+        finally:
+            await alice.close()
+
+
+class TestRT06PqFirstLossRecovery:
+    async def test_pq_recovers_when_first_message_dropped(self):
+        hub, alice, bob, _, _ = await _pair(use_pq=True)
+        try:
+            q = bob._transport._queue
+            await alice.send(bob.identity_hex, b"first-lost")
+            q.get_nowait()  # attacker/relay drops the kem_ct-carrying frame
+            await alice.send(bob.identity_hex, b"second-survives")
+            msg = await bob.receive(timeout=5)
+            assert msg.data == b"second-survives"
+        finally:
+            await alice.close()
+            await bob.close()

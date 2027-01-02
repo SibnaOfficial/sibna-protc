@@ -232,6 +232,7 @@ class Sibna:
         self._snapshot_loaded: bool = False
         self._has_snapshot: bool = False
         self._anchor_remote_seq: int = 0
+        self._persist_lock = asyncio.Lock()
         self._receive_lock = asyncio.Lock()
         self._send_locks: dict[str, asyncio.Lock] = {}
 
@@ -326,18 +327,18 @@ class Sibna:
                 "anchor unreachable with existing state; refusing to load (cannot prove freshness)"
             )
         if not client._has_snapshot:
-            # Fresh-install adoption ONLY for a genuinely empty store. If
-            # prior facade state exists (legacy keys) but the snapshot is
-            # missing/stale while the anchor has advanced, this is a
-            # rollback beyond the snapshot era — refuse (RT-03/RT-05):
-            # adopting here would republish consumed OPKs / resurrect
-            # stale sessions.
-            _legacy_keys = ("self:opk_consumed", _RATE_STOCK_KEY, _PQ_STORE_KEY, "self:state_seq")
-            _has_prior = any(client._store.load(k) is not None for k in _legacy_keys)
-            if _has_prior and client._anchor_remote_seq > 0:
+            # Fresh-install adoption ONLY when the anchor has no record
+            # (remote == 0). If the anchor HAS advanced but no snapshot
+            # exists locally (store wiped / rolled back past the snapshot
+            # era), freshness cannot be proven — refuse to operate rather
+            # than adopt-and-republish consumed OPKs / resurrect stale
+            # sessions (RT-03 final review). Legit reinstalls must resync
+            # out-of-band (e.g. reset the server anchor for the device).
+            if client._anchor_remote_seq > 0:
                 raise SibnaError(
-                    "rollback detected at startup: prior state exists but device snapshot "
-                    f"missing while anchor is at {client._anchor_remote_seq}; refusing to operate"
+                    "anchor exists (seq "
+                    f"{client._anchor_remote_seq}) but no local snapshot; refusing to adopt "
+                    "(possible rollback/wiped store — manual resync required)"
                 )
             client._snapshot_seq = client._anchor_remote_seq
 
@@ -437,8 +438,13 @@ class Sibna:
                 await upload(bundle.to_bytes())
 
     def _save_rate_stock(self) -> None:
-        if self._secrets_allowed():
-            self._store.save(_RATE_STOCK_KEY, json.dumps(self._rate_stock).encode("utf-8"))
+        # RT-03/RT-05 final review: the rate stockpile is persisted ONLY
+        # inside the anchor-committed snapshot (and only when the store
+        # may hold secrets — see _persist). No separate stockpile key is
+        # written anymore; a popped-but-unpersisted token may be reused
+        # after a crash and will be rejected as spent by the relay
+        # (fail-safe direction), then the next stock token is used.
+        return None
 
     async def _next_rate_token(self) -> str:
         if not self._rate_stock:
@@ -475,10 +481,14 @@ class Sibna:
     _SNAPSHOT_KEY = "self:device_snapshot"
 
     async def _refresh_anchor(self) -> bool:
-        """Fetch the transport-side monotonic anchor (RT-03). Returns True
-        if the anchor answered (or no anchor transport is configured, in
-        which case the in-memory high-water mark is the only reference).
-        Callers with existing state MUST treat False as fail-closed."""
+        """Fetch the transport-side monotonic anchor (RT-03).
+
+        Returns True ONLY when the anchor answered with an integer
+        high-water mark. A `None` answer (no record) or any fetch error
+        returns False — callers holding existing state MUST fail closed
+        on False: absence of an anchor record alongside saved state is
+        indistinguishable from a rolled-back anchor and cannot prove
+        freshness. (Fresh installs with no snapshot may proceed.)"""
         fetch = getattr(self._transport, "anchor_fetch", None)
         if not callable(fetch):
             return False
@@ -488,7 +498,8 @@ class Sibna:
                 res = await res
             if isinstance(res, int):
                 self._anchor_remote_seq = max(self._anchor_remote_seq, res)
-            return True
+                return True
+            return False  # None / unexpected payload: NOT a successful fetch
         except Exception:
             return False
 
@@ -544,12 +555,19 @@ class Sibna:
         self._rate_stock = list(snap.get("rate_stock") or [])
 
     async def _persist(self) -> None:
-        """Atomically persist the unified snapshot, then CONFIRM the anchor
-        push before returning (RT-03: no fire-and-forget). On anchor
-        failure this raises — the save is not considered durable. The
-        snapshot is a single store key written before the push, so a
-        crash between write and push leaves seq > anchor (safe direction:
-        loads fine, rollback still detectable against the anchor)."""
+        """Commit protocol (RT-03 final-review): serialized by a global
+        persistence lock, then ANCHOR-FIRST, snapshot-second:
+          1. push seq+1 to the independent anchor (awaited/confirmed);
+          2. write the signed snapshot locally.
+        A crash between the steps leaves anchor > snapshot, so the next
+        startup REFUSES the stale snapshot (fail-closed resync) instead
+        of accepting rolled-back state — the exact window the previous
+        write-first order left open. A push failure raises before any
+        local write, so nothing is silently durable-but-unanchored."""
+        async with self._persist_lock:
+            await self._persist_locked()
+
+    async def _persist_locked(self) -> None:
         seq = self._snapshot_seq + 1
         sessions: dict[str, Any] = {}
         for peer_hex, sess in self._sessions.items():
@@ -563,13 +581,13 @@ class Sibna:
             "profiles": {k: int(v) for k, v in self._profiles.items()},
             "pending_pq": {k: v.hex() for k, v in self._pending_pq_ct.items()},
             "peer_info": self._peer_info,
-            "rate_stock": list(self._rate_stock),
+            # Raw bearer tokens are persisted ONLY into encrypted-at-rest
+            # stores (or RAM-only in-memory); never into plain stores.
+            "rate_stock": list(self._rate_stock) if self._secrets_allowed() else [],
         }
         payload = json.dumps(snap, sort_keys=True, separators=(",", ":")).encode("utf-8")
         snap["sig"] = self._identity.sign(payload).hex()
-        self._store.save(self._SNAPSHOT_KEY, json.dumps(snap).encode("utf-8"))
-        self._snapshot_seq = seq
-        self._has_snapshot = True
+        # Phase 1: anchor commit (confirmed) BEFORE the local write.
         push = getattr(self._transport, "anchor_push", None)
         if callable(push):
             try:
@@ -578,8 +596,12 @@ class Sibna:
                     await res
             except Exception as exc:
                 raise SibnaError(
-                    "anchor push failed; state snapshot written locally but NOT anchor-confirmed"
+                    "anchor push failed BEFORE snapshot write; nothing committed"
                 ) from exc
+        # Phase 2: local snapshot write (single store key, signed).
+        self._store.save(self._SNAPSHOT_KEY, json.dumps(snap).encode("utf-8"))
+        self._snapshot_seq = seq
+        self._has_snapshot = True
 
     async def _save_session(self, peer_hex: str, session: Session) -> None:
         """Register the session in memory and persist the unified snapshot
@@ -1226,12 +1248,16 @@ class Sibna:
         return self._consumed_opks
 
     def _mark_opk_consumed(self, idx: Optional[int]) -> None:
+        """Record consumption IN MEMORY only (RT-05 final review). The
+        consumed set becomes durable exclusively inside the anchor-
+        committed unified snapshot persisted by the immediately following
+        `_persist()` in the same operation (trial-success → mark →
+        persist → deliver). There is deliberately NO separate
+        `self:opk_consumed` store key: a side channel would bypass the
+        snapshot's rollback anchor and could resurrect spent OPKs."""
         if idx is None:
             return
-        consumed = self._load_consumed_opks()
-        if idx not in consumed:
-            consumed.add(idx)
-            self._store.save("self:opk_consumed", json.dumps(sorted(consumed)).encode("utf-8"))
+        self._load_consumed_opks().add(idx)
 
     def _opk_candidates(self) -> list[tuple[Optional[int], Optional[X25519KeyPair]]]:
         """Unconsumed pool entries (index, keypair) plus the SPK-only fallback."""

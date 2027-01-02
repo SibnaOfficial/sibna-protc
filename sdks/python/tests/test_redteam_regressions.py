@@ -407,6 +407,152 @@ class TestRT05CrashAndRollback:
         await alice.close()
 
 
+class _SaveCrashStore(InMemorySessionStore):
+    """Store that simulates a crash exactly at snapshot-write time."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.armed = False
+
+    def save(self, key: str, value: bytes) -> None:
+        if self.armed and key == "self:device_snapshot":
+            raise RuntimeError("simulated crash during snapshot write")
+        super().save(key, value)
+
+
+class TestRT03AnchorCommitOrdering:
+    async def test_crash_after_anchor_push_before_snapshot_write_refused_next_start(self):
+        """Crash window: anchor advanced (push landed) but snapshot write
+        died. Restoring the pre-crash backup must be REFUSED at startup
+        (anchor seq > snapshot seq) — never silently accepted."""
+        hub = LoopbackHubV4()
+        alice = await Sibna.create(seed=ALICE_SEED, transport=_lb(hub, ALICE_SEED), wire=4, use_pq=False)
+        b_store = _SaveCrashStore()
+        bob = await Sibna.create(
+            seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, use_pq=False, store=b_store
+        )
+        await alice.send(bob.identity_hex, b"m1")
+        assert (await bob.receive(timeout=5)).data == b"m1"
+        backup = copy.deepcopy(b_store._data)  # consistent state after m1
+        b_store.armed = True  # crash on next snapshot write (after anchor push)
+        await alice.send(bob.identity_hex, b"m2")
+        with pytest.raises(RuntimeError):
+            await bob.receive(timeout=5)
+        b_store.armed = False
+        # Attacker restores the pre-m2 backup; anchor (hub-side) advanced.
+        b_store._data = copy.deepcopy(backup)
+        with pytest.raises(SibnaError):
+            await Sibna.create(
+                seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, use_pq=False, store=b_store
+            )
+        await alice.close()
+        try:
+            await bob.close()
+        except Exception:
+            pass
+
+    async def test_anchor_none_with_existing_snapshot_refused(self):
+        """Anchor fetch returning None (no record) with saved state present
+        must fail closed (B1), not degrade to local seq."""
+        hub, alice, bob, _, b_store = await _pair(use_pq=False)
+        await alice.send(bob.identity_hex, b"m1")
+        assert (await bob.receive(timeout=5)).data == b"m1"
+        await bob.close()
+
+        class _NoneAnchorTransport(LoopbackTransportV4):
+            def anchor_fetch(self):  # sync None (record missing)
+                return None
+
+        with pytest.raises(SibnaError):
+            await Sibna.create(
+                seed=BOB_SEED,
+                transport=_NoneAnchorTransport(hub, bob.identity_hex),
+                wire=4,
+                use_pq=False,
+                store=b_store,
+            )
+        await alice.close()
+
+
+class TestRT05CrashSemantics:
+    async def test_crash_after_mark_before_persist_then_recovery(self):
+        """Crash injected at _persist (after in-memory OPK mark, before
+        any durable commit): nothing was delivered durably, so restart
+        re-establishes cleanly from the initiator's next message — and
+        the OPK ends consumed exactly once, durably."""
+        hub, alice, bob, _, b_store = await _pair(use_pq=False)
+        # The OPK Alice will claim (first claimable bundle in the hub).
+        claimed_opk = BundleV4.from_bytes(hub._bundles[bob.identity_hex][0]).onetime_prekey
+        real_persist = bob._persist
+
+        async def crashing_persist():
+            raise RuntimeError("simulated crash before commit")
+
+        try:
+            await alice.send(bob.identity_hex, b"m1")
+            bob._persist = crashing_persist  # type: ignore[method-assign]
+            with pytest.raises(RuntimeError):
+                await bob.receive(timeout=5)
+        finally:
+            bob._persist = real_persist  # type: ignore[method-assign]
+        # Abandon bob1 (crash), recreate from same store.
+        bob2 = await Sibna.create(
+            seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, use_pq=False, store=b_store
+        )
+        try:
+            await alice.send(bob2.identity_hex, b"m2-after-crash")
+            assert (await bob2.receive(timeout=5)).data == b"m2-after-crash"
+            await bob2.close()
+            before = len(hub._bundles[bob2.identity_hex])
+            bob3 = await Sibna.create(
+                seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, use_pq=False, store=b_store
+            )
+            try:
+                # Only bundles published by THIS create may be judged; the
+                # hub list retains leftovers from earlier publishes.
+                newly_published = [
+                    BundleV4.from_bytes(b).onetime_prekey
+                    for b in hub._bundles[bob3.identity_hex][before:]
+                ]
+                assert claimed_opk not in newly_published, (
+                    "consumed OPK republished after crash recovery"
+                )
+            finally:
+                await bob3.close()
+        finally:
+            await alice.close()
+            try:
+                await bob.close()
+            except Exception:
+                pass
+
+
+class TestRateStockPrivacy:
+    async def test_no_raw_rate_tokens_in_plain_store(self):
+        from tests.test_facade import _PlainDictStore
+
+        hub = LoopbackHubV4()
+        alice = await Sibna.create(seed=ALICE_SEED, transport=_lb(hub, ALICE_SEED), wire=4, use_pq=False)
+        b_store = _PlainDictStore()
+        bob = await Sibna.create(
+            seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, use_pq=False, store=b_store
+        )
+        issued = set(bob._rate_stock)  # peek stockpile issued at create
+        assert issued, "expected an issued rate stockpile at create"
+        try:
+            await alice.send(bob.identity_hex, b"m1")
+            assert (await bob.receive(timeout=5)).data == b"m1"
+            await bob.send(alice.identity_hex, b"m2")
+            assert (await alice.receive(timeout=5)).data == b"m2"
+            blob = b"\n".join(bytes(v) for v in b_store.data.values())
+            for tok in issued:
+                assert tok.encode() not in blob, "raw rate token persisted in plain store"
+                assert bytes.fromhex(tok) not in blob
+        finally:
+            await alice.close()
+            await bob.close()
+
+
 class TestSuspicionConcurrency:
     async def test_concurrent_sends_same_peer_all_delivered(self):
         hub, alice, bob, _, _ = await _pair(use_pq=False)

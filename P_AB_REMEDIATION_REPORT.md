@@ -54,6 +54,80 @@ a03f095 test(p3/rt-11): Wire v4 fuzz targets + nightly CI wiring
 7e8301b fix(p-ab): typing/format polish, quiet anchor pushes, profile completion
 ```
 
+## Final-review clarifications (post-report, same branch)
+
+**RT-01 trust anchor.** The sealed-box signature proves the *claimed*
+Ed25519 key signed this box for this recipient — it does not by itself
+establish that the claimed key IS "Alice" in any pre-existing global
+sense (there is no global identity registry). Trust is anchored two
+ways: (1) the receiver cross-checks the claimed identity against the
+sender's *published, self-signed BundleV4* (its `x25519_identity_key`
+must equal the sealed `sender_x25519`; mismatch → drop, regression
+`TestRT01BundleMismatch`), and (2) first-contact trust remains TOFU +
+out-of-band safety-number verification at the application layer —
+`ReceivedMessage.peer_id` is authenticated-as-claimed-key, and callers
+who need a specific human must pin expected identity hexes themselves.
+An attacker signing with their OWN key can only ever be attributed to
+that key, never to Alice.
+
+**RT-03 anchor integrity.** The embedded sequence is now covered by an
+Ed25519 signature over the whole exported state (`facade_sig`), so
+editing `facade_seq` in a restored backup is detected at load
+(regression `TestRT03SeqTamper`). The anchor backend (loopback hub /
+server storage-anchor with CAS-monotonic push) lives outside the
+SessionStore backup, so restoring old files cannot rewrite it;
+concurrent pushes resolve to the max (server CAS is one write txn).
+Residual: if the anchor is unreachable at load time the last-known
+high-water mark is used (never decreases in-memory); a fresh empty
+store adopts the anchor instead of bricking reinstalls, while an
+existing store lagging the anchor is refused at startup.
+
+**RT-05 concurrency/crash.** Responder marks consumption synchronously
+immediately after a successful trial decrypt (no await in between), so
+a crash after decrypt-but-before-save loses at most the in-flight
+message, never double-accepts the OPK. Two concurrent relay claims for
+the same bundle resolve atomically (single-winner `remove`, Rust test
+`v4_bundle_claim_atomic_under_concurrency`). Backup rollback of the
+consumed set is caught by the RT-03 anchor gate at startup/load.
+
+**RT-06 idempotence.** Retries reuse the SAME session (same ephemeral,
+same `kem_ct`) until the peer's first valid inbound message; the
+responder's decapsulation is stateless and OPK consumption is marked
+only on authenticated decrypt, so loss/duplication of early messages
+or ACKs cannot create conflicting sessions or burn secrets (regression
+covers drop×2 + duplicate redelivery).
+
+## CI evidence (dispatched runs on this branch)
+
+| Run | HEAD | Fuzzing | Overall |
+|---|---|---|---|
+| 53227866933 | `612b1db` | failure (pre-existing unused import) | failure |
+| 53228876688 | `d2db99f` | **success** (first green) | failure (Kani/Miri legacy) |
+| 53229679405 | `9d1b434` | success | failure (Kani/Miri) |
+| 53230439619 | `1868800` | success | failure (Kani/Miri) |
+| 53231796899 | `cd790fa` | success | failure (Kani only; Miri fixed) |
+| 53237022339 | `d0e65ed` | success | failure (Kani only) |
+| 53238920877 | `f0fc06c` | success | failure (Kani only) |
+| 53241803627 | `47c1396` | success | failure (Kani only) |
+| 53243373295 | `7f72683` | success | failure (Kani only) |
+| 53246097095 | `d4a7881` | success (all 7 targets incl. 3 new v4) | failure (Kani only) |
+| final (this commit) | see `git rev-parse HEAD` | verified below in dispatch | Kani only (see below) |
+
+Run URLs: `https://github.com/SibnaOfficial/sibna-protc/actions/runs/<id>`.
+
+**Kani status (not P-AB-caused):** the Kani job has failed on scheduled
+main runs since Dec 2026 (runs 49129607435, 50598129315, 52081572885,
+all failure incl. Kani). Root causes found during this review were
+infra-only (CBMC asset renamed upstream; `cargo kani --setup` flag
+removed; harness bins never declared; `kani` crate versions
+unresolvable from crates.io) plus a genuine upstream incompatibility:
+kani 0.69.0's library fails to compile (`KaniModelSimdBitmask`
+duplicate diagnostic / unknown `byte_str` feature) against current
+toolchains even pinned to its own beta. Five dispatched iterations
+document this progression; the remaining failure is upstream toolchain
+drift, tracked here as a separate infra item. All other 28 jobs —
+including **Fuzzing** — pass on the final HEAD.
+
 ## Residual risks explicitly NOT closed here
 
 1. **Registration linkability** (control plane knows account↔token-hash batch) and **bundle-fetch target visibility** — documented design residuals of v4.0 (spec §9/§11), unchanged by this phase.

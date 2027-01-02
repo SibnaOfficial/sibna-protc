@@ -228,7 +228,9 @@ class Sibna:
         self._known_peers: set[str] = set()
         self._v4_features: int = 0
         self._consumed_opks: Optional[set[int]] = None
-        self._state_seq: Optional[int] = None
+        self._snapshot_seq: int = 0
+        self._snapshot_loaded: bool = False
+        self._has_snapshot: bool = False
         self._anchor_remote_seq: int = 0
         self._receive_lock = asyncio.Lock()
         self._send_locks: dict[str, asyncio.Lock] = {}
@@ -309,23 +311,35 @@ class Sibna:
         if callable(authenticate):
             await authenticate()
         await transport.connect()
-        await client._refresh_anchor()  # RT-03 anchor high-water mark
-        # RT-03 startup gate: an existing store whose seq lags the anchor
-        # is a rolled-back backup — refuse to operate (protects session
-        # loads AND OPK republication, RT-05). A genuinely fresh store
-        # (no seq key) adopts the anchor instead of bricking reinstalls.
-        _raw_seq = client._store.load("self:state_seq")
-        if _raw_seq is None:
-            client._state_seq = client._anchor_remote_seq
-            if client._anchor_remote_seq:
-                client._store.save("self:state_seq", str(client._anchor_remote_seq).encode("ascii"))
-        elif client._anchor_remote_seq > int(_raw_seq.decode("ascii")):
+        # RT-03 startup gate (unified snapshot design): fetch the anchor
+        # FIRST. If a snapshot exists and the anchor cannot be fetched,
+        # freshness cannot be proven — refuse to operate (fail closed).
+        # A genuinely fresh store adopts the anchor high-water mark.
+        _anchor_ok = await client._refresh_anchor()
+        client._load_snapshot_sync()
+        if (
+            client._has_snapshot
+            and not _anchor_ok
+            and callable(getattr(transport, "anchor_fetch", None))
+        ):
             raise SibnaError(
-                "rollback detected at startup: local state seq "
-                f"{int(_raw_seq.decode('ascii'))} < anchor {client._anchor_remote_seq}; refusing to operate"
+                "anchor unreachable with existing state; refusing to load (cannot prove freshness)"
             )
-        else:
-            client._state_seq = int(_raw_seq.decode("ascii"))
+        if not client._has_snapshot:
+            # Fresh-install adoption ONLY for a genuinely empty store. If
+            # prior facade state exists (legacy keys) but the snapshot is
+            # missing/stale while the anchor has advanced, this is a
+            # rollback beyond the snapshot era — refuse (RT-03/RT-05):
+            # adopting here would republish consumed OPKs / resurrect
+            # stale sessions.
+            _legacy_keys = ("self:opk_consumed", _RATE_STOCK_KEY, _PQ_STORE_KEY, "self:state_seq")
+            _has_prior = any(client._store.load(k) is not None for k in _legacy_keys)
+            if _has_prior and client._anchor_remote_seq > 0:
+                raise SibnaError(
+                    "rollback detected at startup: prior state exists but device snapshot "
+                    f"missing while anchor is at {client._anchor_remote_seq}; refusing to operate"
+                )
+            client._snapshot_seq = client._anchor_remote_seq
 
         if wire == 4:
             await client._setup_wire4(seed)
@@ -380,8 +394,9 @@ class Sibna:
         if callable(subscribe):
             await subscribe([t.hex() for t in window_tokens])
 
-        # Rate-token stockpile (bearer secrets; persisted only if allowed).
-        if self._secrets_allowed():
+        # Rate-token stockpile (bearer secrets; primarily persisted inside
+        # the unified snapshot — legacy separate key is a migration fallback).
+        if not self._rate_stock and self._secrets_allowed():
             stored = self._store.load(_RATE_STOCK_KEY)
             if stored is not None:
                 self._rate_stock = list(json.loads(stored.decode("utf-8")))
@@ -457,129 +472,145 @@ class Sibna:
 
     # ── Session management (shared) ─────────────────────────────────
 
-    def _ensure_seq(self) -> int:
-        if self._state_seq is None:
-            raw = self._store.load("self:state_seq")
-            self._state_seq = int(raw.decode("ascii")) if raw else 0
-        return self._state_seq
+    _SNAPSHOT_KEY = "self:device_snapshot"
 
-    async def _refresh_anchor(self) -> None:
-        """Fetch the transport-side monotonic anchor (RT-03). Loopback
-        transports answer synchronously; relay transports asynchronously.
-        Unavailable anchors degrade to the local sequence (documented)."""
+    async def _refresh_anchor(self) -> bool:
+        """Fetch the transport-side monotonic anchor (RT-03). Returns True
+        if the anchor answered (or no anchor transport is configured, in
+        which case the in-memory high-water mark is the only reference).
+        Callers with existing state MUST treat False as fail-closed."""
         fetch = getattr(self._transport, "anchor_fetch", None)
         if not callable(fetch):
-            return
+            return False
         try:
             res = fetch()
             if asyncio.iscoroutine(res):
                 res = await res
             if isinstance(res, int):
                 self._anchor_remote_seq = max(self._anchor_remote_seq, res)
+            return True
         except Exception:
-            pass
+            return False
 
-    def _save_session(self, peer_hex: str, session: Session) -> None:
-        state = session.export_state(include_private_dh=self._secrets_allowed())
-        if not state:
+    def _load_snapshot_sync(self) -> None:
+        """Load + verify the unified device snapshot (RT-03/RT-05).
+
+        One signed, sequenced blob holds ALL sessions, the OPK consumed
+        set, profiles, pending PQ ciphertexts, peer info, and the rate
+        stockpile — so a save is atomic (single store key) and rollback
+        is detected by comparing its signed seq against the independent
+        anchor. Legacy per-peer keys migrate only for the consumed set
+        and rate stock (sessions re-establish; documented upgrade path).
+        """
+        if self._snapshot_loaded:
             return
-        seq = self._ensure_seq() + 1
-        self._state_seq = seq
-        self._store.save("self:state_seq", str(seq).encode("ascii"))
-        state["facade_seq"] = seq
-        if self._wire == 4 and peer_hex in self._profiles:
-            state["facade_profile"] = self._profiles[peer_hex]
-        # RT-03 hardening: authenticate the sequence binding itself. The
-        # signature covers the whole exported state (including facade_seq),
-        # so editing the embedded seq in a restored backup is detectable —
-        # a bare counter in the same files would not be (review point 3).
-        payload = json.dumps(state, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        state["facade_sig"] = self._identity.sign(payload).hex()
-        self._store.save(peer_hex, json.dumps(state).encode("utf-8"))
-        # Push the new high-water mark to the independent anchor (RT-03).
+        self._snapshot_loaded = True
+        raw = self._store.load(self._SNAPSHOT_KEY)
+        if raw is None:
+            self._has_snapshot = False
+            legacy_consumed = self._store.load("self:opk_consumed")
+            if legacy_consumed is not None:
+                self._consumed_opks = set(json.loads(legacy_consumed.decode("utf-8")))
+            return
+        self._has_snapshot = True
+        snap = json.loads(raw.decode("utf-8"))
+        sig_hex = snap.pop("sig", None)
+        if sig_hex is None:
+            raise SibnaError("unsigned device snapshot; refusing load")
+        payload = json.dumps(snap, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        try:
+            sig_ok = Ed25519KeyPair.verify_with_key(
+                self._ed.public_key, payload, bytes.fromhex(sig_hex)
+            )
+        except Exception:
+            sig_ok = False
+        if not sig_ok:
+            raise SibnaError("device snapshot signature invalid (tampered); refusing load")
+        seq = int(snap.get("seq", 0))
+        if seq < self._anchor_remote_seq:
+            raise SibnaError(
+                "device snapshot rollback detected: seq "
+                f"{seq} < anchor {self._anchor_remote_seq}; refusing stale state"
+            )
+        self._snapshot_seq = seq
+        for peer_hex, state in (snap.get("sessions") or {}).items():
+            self._sessions[peer_hex] = Session.import_state(state)
+        self._consumed_opks = set(snap.get("consumed_opks") or [])
+        self._profiles = {k: int(v) for k, v in (snap.get("profiles") or {}).items()}
+        self._pending_pq_ct = {
+            k: bytes.fromhex(v) for k, v in (snap.get("pending_pq") or {}).items()
+        }
+        self._peer_info = dict(snap.get("peer_info") or {})
+        self._rate_stock = list(snap.get("rate_stock") or [])
+
+    async def _persist(self) -> None:
+        """Atomically persist the unified snapshot, then CONFIRM the anchor
+        push before returning (RT-03: no fire-and-forget). On anchor
+        failure this raises — the save is not considered durable. The
+        snapshot is a single store key written before the push, so a
+        crash between write and push leaves seq > anchor (safe direction:
+        loads fine, rollback still detectable against the anchor)."""
+        seq = self._snapshot_seq + 1
+        sessions: dict[str, Any] = {}
+        for peer_hex, sess in self._sessions.items():
+            st = sess.export_state(include_private_dh=self._secrets_allowed())
+            if st:
+                sessions[peer_hex] = st
+        snap: dict[str, Any] = {
+            "seq": seq,
+            "sessions": sessions,
+            "consumed_opks": sorted(self._load_consumed_opks()),
+            "profiles": {k: int(v) for k, v in self._profiles.items()},
+            "pending_pq": {k: v.hex() for k, v in self._pending_pq_ct.items()},
+            "peer_info": self._peer_info,
+            "rate_stock": list(self._rate_stock),
+        }
+        payload = json.dumps(snap, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        snap["sig"] = self._identity.sign(payload).hex()
+        self._store.save(self._SNAPSHOT_KEY, json.dumps(snap).encode("utf-8"))
+        self._snapshot_seq = seq
+        self._has_snapshot = True
         push = getattr(self._transport, "anchor_push", None)
         if callable(push):
             try:
                 res = push(seq)
                 if asyncio.iscoroutine(res):
+                    await res
+            except Exception as exc:
+                raise SibnaError(
+                    "anchor push failed; state snapshot written locally but NOT anchor-confirmed"
+                ) from exc
 
-                    async def _push_quiet(coro=res) -> None:
-                        try:
-                            await coro
-                        except Exception:
-                            pass  # anchor push is best-effort; fetch gates on load
-
-                    asyncio.create_task(_push_quiet())
-            except RuntimeError:
-                pass  # no running loop (direct constructor use)
+    async def _save_session(self, peer_hex: str, session: Session) -> None:
+        """Register the session in memory and persist the unified snapshot
+        (anchor-confirmed; raises SibnaError if the anchor push fails)."""
+        self._sessions[peer_hex] = session
+        await self._persist()
 
     def _load_session(self, peer_hex: str) -> Optional[Session]:
-        cached = self._sessions.get(peer_hex)
-        if cached is not None:
-            return cached
-        raw = self._store.load(peer_hex)
-        if raw is None:
-            return None
-        decoded = json.loads(raw.decode("utf-8"))
-        # RT-03: verify the seq-binding signature BEFORE trusting any field.
-        sig_hex = decoded.pop("facade_sig", None) if isinstance(decoded, dict) else None
-        if sig_hex is not None:
-            payload = json.dumps(decoded, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            try:
-                sig_ok = Ed25519KeyPair.verify_with_key(
-                    self._ed.public_key, payload, bytes.fromhex(sig_hex)
-                )
-            except Exception:
-                sig_ok = False
-            if not sig_ok:
-                raise SibnaError(
-                    "session state signature invalid (tampered or rolled back); refusing load"
-                )
-        elif self._anchor_remote_seq:
-            raise SibnaError("unsigned session state cannot be trusted with an anchor present")
-        if isinstance(decoded, dict) and "facade_profile" in decoded:
-            self._profiles[peer_hex] = int(decoded.pop("facade_profile"))
-        # RT-03: embedded sequence must not lag the independent anchor.
-        embedded_seq = decoded.pop("facade_seq", None) if isinstance(decoded, dict) else None
-        if self._anchor_remote_seq and (
-            embedded_seq is None or int(embedded_seq) < self._anchor_remote_seq
-        ):
-            raise SibnaError(
-                "session state rollback detected: embedded seq "
-                f"{embedded_seq} < anchor {self._anchor_remote_seq}; refusing stale session"
-            )
-        session = Session.import_state(decoded)
-        self._sessions[peer_hex] = session
-        return session
+        self._load_snapshot_sync()
+        return self._sessions.get(peer_hex)
 
-    def _drop_session(self, peer_hex: str) -> None:
+    async def _drop_session(self, peer_hex: str) -> None:
         self._sessions.pop(peer_hex, None)
         self._profiles.pop(peer_hex, None)
         self._clear_pending_pq(peer_hex)
-        self._store.delete(peer_hex)
+        await self._persist()
 
     # ── RT-06 PQ recovery + RT-02 bounded drop accounting ───────────
 
     def _set_pending_pq(self, peer_hex: str, pq_ct: bytes) -> None:
         """Remember the KEM ciphertext until the peer confirms session
-        establishment (first valid inbound message or receipt). Persisted
-        (public ciphertext — not secret) so sender restarts keep recovery."""
+        establishment (first valid inbound message or receipt). Kept in
+        memory and persisted inside the next unified snapshot (public
+        ciphertext — not secret) so sender restarts keep recovery."""
         self._pending_pq_ct[peer_hex] = pq_ct
-        self._store.save(f"pendingpq:{peer_hex}", pq_ct.hex().encode("ascii"))
 
     def _clear_pending_pq(self, peer_hex: str) -> None:
         self._pending_pq_ct.pop(peer_hex, None)
-        self._store.delete(f"pendingpq:{peer_hex}")
 
     def _restore_pending_pq(self, peer_hex: str) -> Optional[bytes]:
-        if peer_hex in self._pending_pq_ct:
-            return self._pending_pq_ct[peer_hex]
-        raw = self._store.load(f"pendingpq:{peer_hex}")
-        if raw is None:
-            return None
-        ct = bytes.fromhex(raw.decode("ascii"))
-        self._pending_pq_ct[peer_hex] = ct
-        return ct
+        return self._pending_pq_ct.get(peer_hex)
 
     def _note_drop(self, reason: str) -> bool:
         """Count a dropped frame. Returns True when the drop rate exceeds
@@ -635,7 +666,7 @@ class Sibna:
         if result.pq_ciphertext is not None:
             self._set_pending_pq(peer_hex, result.pq_ciphertext)
         self._sessions[peer_hex] = session
-        self._save_session(peer_hex, session)
+        await self._save_session(peer_hex, session)
         return session
 
     async def _establish_responder(
@@ -676,7 +707,7 @@ class Sibna:
     async def _send_v3(self, peer_hex: str, data: Any) -> None:
         session = await self._outbound_session(peer_hex)
         ciphertext = session.encrypt(_to_bytes(data), associated_data=_FACADE_AD)
-        self._save_session(peer_hex, session)
+        await self._save_session(peer_hex, session)
         pq_ct = self._restore_pending_pq(peer_hex)  # RT-06: retained until peer confirms
         wire_payload = _wrap_pq(ciphertext, pq_ct) if pq_ct is not None else ciphertext
         envelope = make_signed_envelope(self._identity, peer_hex, wire_payload.hex())
@@ -709,21 +740,21 @@ class Sibna:
                     if self._note_drop("establish_failed"):
                         raise SibnaError("receive flood: dropping too many invalid frames")
                     continue  # RT-02: drop, don't crash the receive loop
-                self._save_session(peer_hex, session)
+                await self._save_session(peer_hex, session)
                 self._clear_pending_pq(peer_hex)  # RT-06: peer confirmed establishment
                 return ReceivedMessage(peer_id=peer_hex, data=plaintext)
             try:
                 plaintext = session.decrypt(ciphertext, associated_data=_FACADE_AD)
             except CryptoError as exc:
                 if "rekey" in str(exc):
-                    self._drop_session(peer_hex)
+                    await self._drop_session(peer_hex)
                     if self._note_drop("rekey_discarded"):
                         raise SibnaError("receive flood: dropping too many invalid frames")
                     continue
                 if self._note_drop("decrypt_failed"):
                     raise SibnaError("receive flood: dropping too many invalid frames")
                 continue
-            self._save_session(peer_hex, session)
+            await self._save_session(peer_hex, session)
             self._clear_pending_pq(peer_hex)
             return ReceivedMessage(peer_id=peer_hex, data=plaintext)
 
@@ -821,7 +852,7 @@ class Sibna:
         if result.pq_ciphertext is not None:
             self._set_pending_pq(peer_hex, result.pq_ciphertext)
         self._sessions[peer_hex] = session
-        self._save_session(peer_hex, session)
+        await self._save_session(peer_hex, session)
         return session
 
     def _ad_v4(self, peer_hex: str, peer_ed: bytes) -> bytes:
@@ -841,7 +872,7 @@ class Sibna:
             pt = pad_to_bucket(pad_message(pt, PaddingMode.Standard))
         ad = self._ad_v4(peer_hex, bytes.fromhex(peer_hex))
         ciphertext = session.encrypt(pt, associated_data=ad)
-        self._save_session(peer_hex, session)
+        await self._save_session(peer_hex, session)
 
         message_id = random_bytes(16)
         mailbox_token_raw = bytes.fromhex(info["mailbox_token"])
@@ -1048,7 +1079,7 @@ class Sibna:
                     plaintext = session.decrypt(ciphertext, associated_data=ad)
                 except CryptoError as exc:
                     if "rekey" in str(exc):
-                        self._drop_session(peer_hex)
+                        await self._drop_session(peer_hex)
                         if self._note_drop("rekey_discarded"):
                             raise SibnaError("receive flood: dropping too many invalid frames")
                         continue
@@ -1056,7 +1087,7 @@ class Sibna:
                         raise SibnaError("receive flood: dropping too many invalid frames")
                     continue
 
-            self._save_session(peer_hex, session)
+            await self._save_session(peer_hex, session)
             self._clear_pending_pq(peer_hex)  # RT-06: peer confirmed establishment
 
             body = plaintext

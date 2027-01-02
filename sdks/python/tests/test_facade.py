@@ -202,10 +202,9 @@ class TestSessionContinuity:
             await alice2.send(bob2.identity_hex, b"m5-after-restart")
             assert (await bob2.receive(timeout=5)).data == b"m5-after-restart"
 
-            # The scalar really was persisted (decrypted store content):
-            restored = Session.import_state(
-                json.loads(bob_store.load(alice2.identity_hex).decode())
-            )
+            # The scalar really was persisted (decrypted snapshot sessions):
+            snap = json.loads(bob_store.load("self:device_snapshot").decode())
+            restored = Session.import_state(snap["sessions"][alice2.identity_hex])
             assert restored._ratchet.dh_local_private is not None
         finally:
             await alice2.close()
@@ -222,10 +221,10 @@ class TestSessionContinuity:
             assert (await alice.receive(timeout=5)).data == b"m2"
 
             for store, peer in ((alice_store, bob.identity_hex), (bob_store, alice.identity_hex)):
-                raw = store.data[peer]
+                raw = store.data["self:device_snapshot"]
                 assert b"dh_local_private" not in raw
-                state = json.loads(raw.decode())
-                assert "dh_local_private" not in state
+                snap = json.loads(raw.decode())
+                assert "dh_local_private" not in snap["sessions"][peer]
         finally:
             await alice.close()
             await bob.close()
@@ -237,11 +236,11 @@ class TestSessionContinuity:
         try:
             await alice.send(bob.identity_hex, b"m1")
             assert (await bob.receive(timeout=5)).data == b"m1"
-            raw = bob_store.raw(alice.identity_hex)
+            raw = bob_store.raw("self:device_snapshot")
             assert b"dh_local_private" not in raw
-            # ...but the decrypted content DOES carry it (continuity gate).
-            state = json.loads(bob_store.load(alice.identity_hex).decode())
-            assert "dh_local_private" in state
+            # ...but the decrypted snapshot sessions DO carry it (continuity gate).
+            snap = json.loads(bob_store.load("self:device_snapshot").decode())
+            assert "dh_local_private" in snap["sessions"][alice.identity_hex]
         finally:
             await alice.close()
             await bob.close()

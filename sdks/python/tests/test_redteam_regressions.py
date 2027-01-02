@@ -76,7 +76,7 @@ class TestRT01Impersonation:
             ct = session.encrypt(
                 pad_to_bucket(pad_message(framed, PaddingMode.Standard)), associated_data=ad_forged
             )
-            eve._save_session(bob.identity_hex, session)
+            await eve._save_session(bob.identity_hex, session)
             message_id = bytes([0xEE] * 16)
             token_raw = bytes.fromhex(info["mailbox_token"])
             sealed = seal_sender(
@@ -175,15 +175,25 @@ class TestRT03Rollback:
             f2 = q.get_nowait()
             await q.put(f2)
             assert (await bob.receive(timeout=5)).data == b"m2"
-            # Attacker restores the older backup and replays m2's frame.
+            await bob.close()
+            # Attacker restores the older backup (snapshot + seq roll back
+            # together); the independent anchor still holds the newer seq,
+            # so recreating the client must refuse the stale state.
             b_store._data = copy.deepcopy(snap)
-            bob._sessions.clear()
-            await q.put(f2)
             with pytest.raises(SibnaError):
-                await bob.receive(timeout=3)
+                await Sibna.create(
+                    seed=BOB_SEED,
+                    transport=_lb(hub, BOB_SEED),
+                    wire=4,
+                    use_pq=False,
+                    store=b_store,
+                )
         finally:
             await alice.close()
-            await bob.close()
+            try:
+                await bob.close()
+            except Exception:
+                pass
 
 
 class TestRT04FragmentBounds:
@@ -229,6 +239,172 @@ class TestRT05OpkNotRepublished:
                 await bob2.close()
         finally:
             await alice.close()
+
+
+class _FlakyAnchorTransport(LoopbackTransportV4):
+    """Loopback transport with toggleable anchor failures (RT-03 outage tests)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fail_fetch = False
+        self.fail_push = False
+
+    def anchor_fetch(self):  # sync (loopback-style)
+        if self.fail_fetch:
+            raise RuntimeError("anchor fetch outage")
+        return super().anchor_fetch()
+
+    def anchor_push(self, seq: int) -> None:
+        if self.fail_push:
+            raise RuntimeError("anchor push outage")
+        return super().anchor_push(seq)
+
+
+class TestRT03AnchorOutages:
+    async def test_anchor_fetch_failure_refuses_existing_state(self):
+        hub = LoopbackHubV4()
+        alice = await Sibna.create(
+            seed=ALICE_SEED, transport=_lb(hub, ALICE_SEED), wire=4, use_pq=False
+        )
+        bob_store = InMemorySessionStore()
+        bob = await Sibna.create(
+            seed=BOB_SEED,
+            transport=_FlakyAnchorTransport(
+                hub, bob_identity := derive_identity_keys(BOB_SEED)[0].public_key.hex()
+            ),
+            wire=4,
+            use_pq=False,
+            store=bob_store,
+        )
+        await alice.send(bob.identity_hex, b"m1")
+        assert (await bob.receive(timeout=5)).data == b"m1"
+        await bob.close()
+        # Anchor unreachable at recreate with existing snapshot: fail closed.
+        flaky = _FlakyAnchorTransport(hub, bob_identity)
+        flaky.fail_fetch = True
+        with pytest.raises(SibnaError):
+            await Sibna.create(
+                seed=BOB_SEED, transport=flaky, wire=4, use_pq=False, store=bob_store
+            )
+        await alice.close()
+
+    async def test_anchor_push_failure_aborts_save(self):
+        hub = LoopbackHubV4()
+        alice = await Sibna.create(
+            seed=ALICE_SEED, transport=_lb(hub, ALICE_SEED), wire=4, use_pq=False
+        )
+        bob_store = InMemorySessionStore()
+        bob_t = _FlakyAnchorTransport(hub, derive_identity_keys(BOB_SEED)[0].public_key.hex())
+        bob = await Sibna.create(
+            seed=BOB_SEED, transport=bob_t, wire=4, use_pq=False, store=bob_store
+        )
+        try:
+            await alice.send(bob.identity_hex, b"m1")
+            assert (await bob.receive(timeout=5)).data == b"m1"
+            # Outage during the next save: send must fail, not silently persist.
+            bob_t.fail_push = True
+            with pytest.raises(SibnaError):
+                await bob.send(alice.identity_hex, b"must-not-be-durable")
+            bob_t.fail_push = False
+            await bob.send(alice.identity_hex, b"after-recovery")
+            assert (await alice.receive(timeout=5)).data == b"after-recovery"
+        finally:
+            await alice.close()
+            await bob.close()
+
+
+class TestThreePartySnapshotRestore:
+    async def test_two_sessions_survive_interleaved_saves_and_restart(self):
+        """B4: Bob holds sessions with Alice AND Eve; saves interleaved in
+        different orders; after close+restart BOTH sessions restore."""
+        hub = LoopbackHubV4()
+        a_store, b_store, e_store = (
+            InMemorySessionStore(),
+            InMemorySessionStore(),
+            InMemorySessionStore(),
+        )
+        alice = await Sibna.create(
+            seed=ALICE_SEED, transport=_lb(hub, ALICE_SEED), wire=4, use_pq=False, store=a_store
+        )
+        eve = await Sibna.create(
+            seed=EVE_SEED, transport=_lb(hub, EVE_SEED), wire=4, use_pq=False, store=e_store
+        )
+        bob = await Sibna.create(
+            seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, use_pq=False, store=b_store
+        )
+        await alice.send(bob.identity_hex, b"a1")
+        assert (await bob.receive(timeout=5)).data == b"a1"
+        await eve.send(bob.identity_hex, b"e1")
+        assert (await bob.receive(timeout=5)).data == b"e1"
+        await bob.send(alice.identity_hex, b"reply-a")
+        assert (await alice.receive(timeout=5)).data == b"reply-a"
+        await bob.send(eve.identity_hex, b"reply-e")
+        assert (await eve.receive(timeout=5)).data == b"reply-e"
+        for c in (alice, eve, bob):
+            await c.close()
+        # Restart all three from the same stores.
+        alice2 = await Sibna.create(
+            seed=ALICE_SEED, transport=_lb(hub, ALICE_SEED), wire=4, use_pq=False, store=a_store
+        )
+        eve2 = await Sibna.create(
+            seed=EVE_SEED, transport=_lb(hub, EVE_SEED), wire=4, use_pq=False, store=e_store
+        )
+        bob2 = await Sibna.create(
+            seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, use_pq=False, store=b_store
+        )
+        try:
+            await alice2.send(bob2.identity_hex, b"a2-after-restart")
+            assert (await bob2.receive(timeout=5)).data == b"a2-after-restart"
+            await eve2.send(bob2.identity_hex, b"e2-after-restart")
+            assert (await bob2.receive(timeout=5)).data == b"e2-after-restart"
+            await bob2.send(alice2.identity_hex, b"bob-to-alice")
+            assert (await alice2.receive(timeout=5)).data == b"bob-to-alice"
+            await bob2.send(eve2.identity_hex, b"bob-to-eve")
+            assert (await eve2.receive(timeout=5)).data == b"bob-to-eve"
+        finally:
+            await alice2.close()
+            await eve2.close()
+            await bob2.close()
+
+
+class TestRT05CrashAndRollback:
+    async def test_crash_after_consumption_no_republication(self):
+        hub, alice, bob, _, b_store = await _pair(use_pq=False)
+        consumed_opk = BundleV4.from_bytes(hub._bundles[bob.identity_hex][0]).onetime_prekey
+        await alice.send(bob.identity_hex, b"consume")
+        assert (await bob.receive(timeout=5)).data == b"consume"
+        # Simulate crash: abandon bob WITHOUT close; recreate from same store.
+        bob2 = await Sibna.create(
+            seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, use_pq=False, store=b_store
+        )
+        try:
+            published = [
+                BundleV4.from_bytes(b).onetime_prekey for b in hub._bundles[bob2.identity_hex]
+            ]
+            assert consumed_opk not in published
+            await alice.send(bob2.identity_hex, b"after-crash")
+            assert (await bob2.receive(timeout=5)).data == b"after-crash"
+        finally:
+            await alice.close()
+            await bob2.close()
+            try:
+                await bob.close()
+            except Exception:
+                pass
+
+    async def test_rollback_to_before_consumption_refused_at_startup(self):
+        hub, alice, bob, _, b_store = await _pair(use_pq=False)
+        pre_consumption = copy.deepcopy(b_store._data)  # backup before any consume
+        await alice.send(bob.identity_hex, b"consume")
+        assert (await bob.receive(timeout=5)).data == b"consume"
+        await bob.close()
+        # Restore pre-consumption backup: anchor has advanced -> refuse.
+        b_store._data = copy.deepcopy(pre_consumption)
+        with pytest.raises(SibnaError):
+            await Sibna.create(
+                seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, use_pq=False, store=b_store
+            )
+        await alice.close()
 
 
 class TestSuspicionConcurrency:
@@ -285,7 +461,7 @@ class TestRT01BundleMismatch:
                 pad_to_bucket(pad_message(framed, PaddingMode.Standard)),
                 associated_data=ad_forged,
             )
-            eve._save_session(bob.identity_hex, session)
+            await eve._save_session(bob.identity_hex, session)
             message_id = bytes([0xEE] * 16)
             token_raw = bytes.fromhex(info["mailbox_token"])
             sealed = seal_sender(
@@ -324,22 +500,25 @@ class TestRT01BundleMismatch:
 
 
 class TestRT03SeqTamper:
-    async def test_edited_embedded_seq_detected_by_signature(self):
+    async def test_edited_snapshot_seq_detected_by_signature(self):
         hub, alice, bob, _, b_store = await _pair(use_pq=False)
         try:
             await alice.send(bob.identity_hex, b"m1")
             assert (await bob.receive(timeout=5)).data == b"m1"
-            raw = b_store.load(alice.identity_hex)
-            state = json.loads(raw.decode())
-            state["facade_seq"] = 999999  # attacker bumps seq to bypass anchor lag check
-            b_store.save(alice.identity_hex, json.dumps(state).encode())
-            bob._sessions.clear()
-            await alice.send(bob.identity_hex, b"m2")
+            await bob.close()
+            snap = json.loads(b_store.load("self:device_snapshot").decode())
+            snap["seq"] = 999999  # attacker bumps seq to bypass anchor lag check
+            b_store.save("self:device_snapshot", json.dumps(snap).encode())
             with pytest.raises(SibnaError):
-                await bob.receive(timeout=3)
+                await Sibna.create(
+                    seed=BOB_SEED,
+                    transport=_lb(hub, BOB_SEED),
+                    wire=4,
+                    use_pq=False,
+                    store=b_store,
+                )
         finally:
             await alice.close()
-            await bob.close()
 
 
 class TestRT06PqFirstLossRecovery:

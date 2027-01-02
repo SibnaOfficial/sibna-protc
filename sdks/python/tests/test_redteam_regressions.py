@@ -426,7 +426,9 @@ class TestRT03AnchorCommitOrdering:
         died. Restoring the pre-crash backup must be REFUSED at startup
         (anchor seq > snapshot seq) — never silently accepted."""
         hub = LoopbackHubV4()
-        alice = await Sibna.create(seed=ALICE_SEED, transport=_lb(hub, ALICE_SEED), wire=4, use_pq=False)
+        alice = await Sibna.create(
+            seed=ALICE_SEED, transport=_lb(hub, ALICE_SEED), wire=4, use_pq=False
+        )
         b_store = _SaveCrashStore()
         bob = await Sibna.create(
             seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, use_pq=False, store=b_store
@@ -514,9 +516,9 @@ class TestRT05CrashSemantics:
                     BundleV4.from_bytes(b).onetime_prekey
                     for b in hub._bundles[bob3.identity_hex][before:]
                 ]
-                assert claimed_opk not in newly_published, (
-                    "consumed OPK republished after crash recovery"
-                )
+                assert (
+                    claimed_opk not in newly_published
+                ), "consumed OPK republished after crash recovery"
             finally:
                 await bob3.close()
         finally:
@@ -532,7 +534,9 @@ class TestRateStockPrivacy:
         from tests.test_facade import _PlainDictStore
 
         hub = LoopbackHubV4()
-        alice = await Sibna.create(seed=ALICE_SEED, transport=_lb(hub, ALICE_SEED), wire=4, use_pq=False)
+        alice = await Sibna.create(
+            seed=ALICE_SEED, transport=_lb(hub, ALICE_SEED), wire=4, use_pq=False
+        )
         b_store = _PlainDictStore()
         bob = await Sibna.create(
             seed=BOB_SEED, transport=_lb(hub, BOB_SEED), wire=4, use_pq=False, store=b_store

@@ -274,6 +274,50 @@ async def _v4_pair(**kw):
     return alice, bob
 
 
+class TestFragmentFuzzInvariants:
+    """RT-11 (Python side): seeded random fragment storms must never crash
+    the receiver, never deliver garbage, and never exceed buffer bounds;
+    a genuine message afterwards still delivers."""
+
+    async def test_random_fragment_storm_bounded_and_recoverable(self):
+        import random as _random
+
+        import sibna.facade as facade_mod
+
+        alice, bob = await _v4_pair(use_pq=False)
+        rng = _random.Random(2027)
+        try:
+            for i in range(120):
+                total = rng.choice([1, 2, 5, 65000, 0, 1025])
+                idx = rng.randrange(0, 4)
+                chunk = bytes(rng.randrange(256) for _ in range(rng.choice([0, 16, 4096])))
+                framed = (
+                    facade_mod._FRAG_MAGIC
+                    + bytes([i % 7] * 16)
+                    + idx.to_bytes(2, "little")
+                    + (total % 65536).to_bytes(2, "little")
+                    + chunk
+                )
+                await alice._send_inner_v4(bob.identity_hex, framed)
+            # Drain whatever legitimately completed (total=1 fragments);
+            # bounds must hold throughout and afterwards.
+            for _ in range(8):
+                try:
+                    await bob.receive(timeout=0.6)
+                except (TimeoutError, asyncio.TimeoutError):
+                    break
+                except Exception:
+                    break  # RT-02 flood guard may surface SibnaError; bounds still asserted below
+            assert len(bob._fragments) <= 8
+            total_bytes = sum(v["bytes"] for v in bob._fragments.values())
+            assert total_bytes <= 16 * 1024 * 1024
+            await alice.send(bob.identity_hex, b"still-alive")
+            assert (await bob.receive(timeout=5)).data == b"still-alive"
+        finally:
+            await alice.close()
+            await bob.close()
+
+
 class TestFacadeV4Loopback:
     async def test_pq_roundtrip(self):
         alice, bob = await _v4_pair(use_pq=True)

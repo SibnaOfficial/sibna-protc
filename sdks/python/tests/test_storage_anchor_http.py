@@ -32,23 +32,25 @@ def test_anchor_fetch_and_monotonic_push(server_url):
     # Nothing anchored yet.
     assert client.fetch_storage_anchor(device_id) is None
 
-    # Push 10 (auto-registers the device), fetch returns it via GET
+    # Push 1 (auto-registers the device), fetch returns it via GET
     # (claims.sub identity — the route has no user_id path param).
-    client.push_storage_anchor(device_id, 10)
-    assert client.fetch_storage_anchor(device_id) == 10
+    client.push_storage_anchor(
+        device_id, expected_previous_sequence=0, new_sequence=1, snapshot_digest="0" * 64
+    )
+    assert client.fetch_storage_anchor(device_id) == 1
 
     # Lower sequence must be rejected and must not lower the anchor.
     with pytest.raises(NetworkError):
-        client.push_storage_anchor(device_id, 5)
-    assert client.fetch_storage_anchor(device_id) == 10
+        client.push_storage_anchor(device_id, 1, 0, "0" * 64)
+    assert client.fetch_storage_anchor(device_id) == 1
 
     # Equal sequence is an idempotent retry: accepted, value unchanged.
-    client.push_storage_anchor(device_id, 10)
-    assert client.fetch_storage_anchor(device_id) == 10
+    client.push_storage_anchor(device_id, 1, 1, "0" * 64)
+    assert client.fetch_storage_anchor(device_id) == 1
 
     # Higher sequence advances the anchor.
-    client.push_storage_anchor(device_id, 11)
-    assert client.fetch_storage_anchor(device_id) == 11
+    client.push_storage_anchor(device_id, 1, 2, "0" * 64)
+    assert client.fetch_storage_anchor(device_id) == 2
 
 
 def test_anchor_push_requires_registered_device(server_url):
@@ -62,7 +64,9 @@ def test_anchor_push_requires_registered_device(server_url):
         json={
             "user_id": client.identity.public_key_hex,
             "device_id": device_id,
-            "sequence_number": 3,
+            "sequence_number": 1,
+            "expected_previous_sequence": 0,
+            "snapshot_digest": "0" * 64,
         },
         headers=headers,
         timeout=10,
@@ -76,10 +80,12 @@ def test_anchor_push_requires_registered_device(server_url):
         json={
             "user_id": client.identity.public_key_hex,
             "device_id": device_id,
-            "sequence_number": 3,
+            "sequence_number": 1,
+            "expected_previous_sequence": 0,
+            "snapshot_digest": "0" * 64,
         },
         headers=headers,
         timeout=10,
     )
     assert r.status_code == 200
-    assert client.fetch_storage_anchor(device_id) == 3
+    assert client.fetch_storage_anchor(device_id) == 1

@@ -17,7 +17,7 @@ cryptographic wire format (ratchet ciphertext) is unchanged. Wire v4
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from typing import Optional, Protocol, runtime_checkable
 
 
 @runtime_checkable
@@ -38,6 +38,30 @@ class Transport(Protocol):
 
     async def close(self) -> None:
         """Close the transport and release resources."""
+        ...
+
+    # RT-03: Anchor integration (mandatory for persistent stores)
+    async def anchor_fetch(self) -> Optional[tuple[int, str]]:
+        """Fetch the current anchor record (sequence, snapshot_digest_hex).
+
+        Returns None if no anchor record exists yet.
+        Returns (sequence, snapshot_digest_hex) tuple if anchor exists.
+        """
+        ...
+
+    async def anchor_push(
+        self, expected_previous_sequence: int, new_sequence: int, snapshot_digest_hex: str
+    ) -> None:
+        """Atomically commit a new anchor record.
+
+        Args:
+            expected_previous_sequence: The sequence number we expect to be currently stored.
+            new_sequence: The new sequence number (must be expected + 1).
+            snapshot_digest_hex: SHA-256 hex digest of the signed snapshot being committed.
+
+        Raises:
+            RuntimeError: If the anchor commit fails (conflict, not found, etc.)
+        """
         ...
 
 

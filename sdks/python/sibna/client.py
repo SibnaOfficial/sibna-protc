@@ -243,18 +243,19 @@ class SibnaClient:
         )
         self._check_response(r, "storage/device-link")
 
-    def push_storage_anchor(self, device_id: int, sequence_number: int) -> None:
-        """Push the latest storage sequence number to the server anchor.
-
-        This provides an external freshness anchor for rollback protection.
-        Must be called after every successful local storage save. The
-        server enforces monotonicity (lower values are rejected with 409)
-        and requires the device to be registered (done automatically here
-        via an identity-signed device link).
-
-        Args:
-            device_id: Device ID (u64)
-            sequence_number: Monotonic sequence number
+    def push_storage_anchor(
+        self,
+        device_id: int,
+        expected_previous_sequence: int,
+        new_sequence: int,
+        snapshot_digest: str,
+    ) -> None:
+        """Atomically commit (expected_previous_sequence -> new_sequence,
+        snapshot_digest) to the server anchor (RT-03 CAS). The server
+        accepts only when its stored sequence equals
+        `expected_previous_sequence` and new == expected+1, or on an
+        idempotent retry with the identical digest. Conflicts -> 409.
+        Device registration (identity-signed link) is done automatically.
         """
         if not self.identity:
             raise AuthError("No identity loaded — cannot push storage anchor")
@@ -264,18 +265,18 @@ class SibnaClient:
             json={
                 "user_id": self.identity.public_key_hex,
                 "device_id": device_id,
-                "sequence_number": sequence_number,
+                "sequence_number": new_sequence,
+                "expected_previous_sequence": expected_previous_sequence,
+                "snapshot_digest": snapshot_digest,
             },
             headers=self._auth_headers(),
             timeout=self.timeout,
         )
         self._check_response(r, "storage/anchor/push")
 
-    def fetch_storage_anchor(self, device_id: int) -> Optional[int]:
-        """Fetch the latest stored sequence number from the server anchor.
-
-        Returns None if no anchor exists yet.
-        """
+    def fetch_storage_anchor_record(self, device_id: int) -> Optional[tuple[int, str]]:
+        """Fetch the anchored (sequence, snapshot_digest) record, or None
+        if the server has no anchor record for this device yet."""
         r = self._session.get(
             f"{self.server}/v1/storage/anchor",
             headers=self._auth_headers(),
@@ -284,7 +285,15 @@ class SibnaClient:
         )
         self._check_response(r, "storage/anchor/fetch")
         data = r.json()
-        return cast(Optional[int], data.get("sequence_number"))
+        seq = data.get("sequence_number")
+        if seq is None:
+            return None
+        return (int(seq), str(data.get("snapshot_digest") or ""))
+
+    def fetch_storage_anchor(self, device_id: int) -> Optional[int]:
+        """Fetch the latest stored sequence number (compat wrapper)."""
+        record = self.fetch_storage_anchor_record(device_id)
+        return record[0] if record is not None else None
 
     # ── Messages ────────────────────────────────────────────────────
 
@@ -647,18 +656,16 @@ class AsyncSibnaClient:
                 if r.status >= 400:
                     raise NetworkError(f"Register device failed: {r.status}")
 
-    async def push_storage_anchor(self, device_id: int, sequence_number: int) -> None:
-        """Push the latest storage sequence number to the server anchor.
-
-        This provides an external freshness anchor for rollback protection.
-        Must be called after every successful local storage save. The
-        server enforces monotonicity (lower values are rejected) and
-        requires the device to be registered (done automatically here).
-
-        Args:
-            device_id: Device ID (u64)
-            sequence_number: Monotonic sequence number
-        """
+    async def push_storage_anchor(
+        self,
+        device_id: int,
+        expected_previous_sequence: int,
+        new_sequence: int,
+        snapshot_digest: str,
+    ) -> None:
+        """Atomically commit (expected_previous, new_sequence, digest) to
+        the server anchor (RT-03 CAS; see sync client for semantics).
+        Device registration is done automatically here."""
         if not self.jwt_token:
             raise AuthError("Must authenticate first")
         if not self.identity:
@@ -676,7 +683,9 @@ class AsyncSibnaClient:
                 json={
                     "user_id": self.identity.public_key_hex,
                     "device_id": device_id,
-                    "sequence_number": sequence_number,
+                    "sequence_number": new_sequence,
+                    "expected_previous_sequence": expected_previous_sequence,
+                    "snapshot_digest": snapshot_digest,
                 },
                 headers={"Authorization": f"Bearer {self.jwt_token}"},
             ) as r:
@@ -685,11 +694,9 @@ class AsyncSibnaClient:
                 if r.status >= 400:
                     raise NetworkError(f"Push anchor failed: {r.status}")
 
-    async def fetch_storage_anchor(self, device_id: int) -> Optional[int]:
-        """Fetch the latest stored sequence number from the server anchor.
-
-        Returns None if no anchor exists yet.
-        """
+    async def fetch_storage_anchor_record(self, device_id: int) -> Optional[tuple[int, str]]:
+        """Fetch the anchored (sequence, snapshot_digest) record, or None
+        if the server has no anchor record for this device yet."""
         if not self.jwt_token:
             raise AuthError("Must authenticate first")
         if not self.identity:
@@ -710,7 +717,15 @@ class AsyncSibnaClient:
                 if r.status >= 400:
                     raise NetworkError(f"Fetch anchor failed: {r.status}")
                 data = await r.json()
-                return cast(Optional[int], data.get("sequence_number"))
+                seq = data.get("sequence_number")
+                if seq is None:
+                    return None
+                return (int(seq), str(data.get("snapshot_digest") or ""))
+
+    async def fetch_storage_anchor(self, device_id: int) -> Optional[int]:
+        """Fetch the latest stored sequence number (compat wrapper)."""
+        record = await self.fetch_storage_anchor_record(device_id)
+        return record[0] if record is not None else None
 
     async def send(
         self,

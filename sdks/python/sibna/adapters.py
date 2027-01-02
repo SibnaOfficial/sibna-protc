@@ -17,6 +17,7 @@ These adapters carry bytes only; they never touch plaintext or keys.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from typing import Any, Dict, Optional
 
@@ -80,18 +81,30 @@ class LoopbackHub:
 
 
 class _LoopbackAnchorMixin:
-    """Sync anchor surface shared by loopback transports (RT-03)."""
+    """Sync anchor surface shared by loopback transports (RT-03).
+
+    Implements the SAME digest-bound CAS rules as the relay server:
+    accept iff stored seq == expected_previous and new == expected+1;
+    idempotent iff (seq,digest) exactly matches the stored record;
+    otherwise raise RuntimeError (conflict)."""
 
     _hub: Any
     identity_hex: str
 
-    def anchor_push(self, seq: int) -> None:
-        current = self._hub._anchors.get(self.identity_hex, 0)
-        if seq > current:
-            self._hub._anchors[self.identity_hex] = seq
+    def anchor_push(self, expected_previous: int, new_sequence: int, digest_hex: str) -> None:
+        current = self._hub._anchors.get(self.identity_hex)
+        cur_seq, cur_digest = current if current is not None else (0, "")
+        if current is not None and new_sequence == cur_seq and digest_hex == cur_digest:
+            return  # idempotent retry
+        if cur_seq == expected_previous and new_sequence == expected_previous + 1:
+            self._hub._anchors[self.identity_hex] = (new_sequence, digest_hex)
+            return
+        raise RuntimeError(
+            f"anchor conflict: stored={current} expected_prev={expected_previous} new={new_sequence}"
+        )
 
-    def anchor_fetch(self) -> Optional[int]:
-        result: Optional[int] = self._hub._anchors.get(self.identity_hex)
+    def anchor_fetch(self) -> Optional[tuple[int, str]]:
+        result: Optional[tuple[int, str]] = self._hub._anchors.get(self.identity_hex)
         return result
 
 
@@ -181,7 +194,9 @@ class RelayTransport:
         await self.client.send(envelope["recipient_id"], envelope["payload_hex"])
 
     # RT-03 anchor via the server storage-anchor API (device 0).
-    async def anchor_push(self, seq: int) -> None:
+    async def anchor_push(
+        self, expected_previous_sequence: int, new_sequence: int, snapshot_digest_hex: str
+    ) -> None:
         if not getattr(self, "_anchor_registered", False):
             await self.client.register_storage_device(0)
             self._anchor_registered = True
@@ -192,7 +207,9 @@ class RelayTransport:
         payload = {
             "user_id": self.client.identity.public_key_hex,
             "device_id": 0,
-            "sequence_number": seq,
+            "sequence_number": new_sequence,
+            "expected_previous_sequence": expected_previous_sequence,
+            "snapshot_digest": snapshot_digest_hex,
         }
         # Retry with backoff on 429: the relay's per-IP burst bucket is
         # shared across facades in tests/embeddings; snapshot persists are
@@ -209,8 +226,9 @@ class RelayTransport:
                 await asyncio.sleep(delay)
                 delay *= 2
 
-    async def anchor_fetch(self) -> Optional[int]:
-        return await self.client.fetch_storage_anchor(0)
+    async def anchor_fetch(self) -> Optional[tuple[int, str]]:
+        record = await self.client.fetch_storage_anchor_record(0)
+        return record
 
     async def recv_frame(self) -> bytes:
         envelope = await self._queue.get()
@@ -391,7 +409,9 @@ class RelayTransportV4:
         raise NetworkError("v4 bundle fetch requires a blind rate token")
 
     # RT-03 anchor via the server storage-anchor API (device 0).
-    async def anchor_push(self, seq: int) -> None:
+    async def anchor_push(
+        self, expected_previous_sequence: int, new_sequence: int, snapshot_digest_hex: str
+    ) -> None:
         if not getattr(self, "_anchor_registered", False):
             await self.client.register_storage_device(0)
             self._anchor_registered = True
@@ -402,7 +422,9 @@ class RelayTransportV4:
         payload = {
             "user_id": self.client.identity.public_key_hex,
             "device_id": 0,
-            "sequence_number": seq,
+            "sequence_number": new_sequence,
+            "expected_previous_sequence": expected_previous_sequence,
+            "snapshot_digest": snapshot_digest_hex,
         }
         # Retry with backoff on 429: the relay's per-IP burst bucket is
         # shared across facades in tests/embeddings; snapshot persists are
@@ -419,8 +441,9 @@ class RelayTransportV4:
                 await asyncio.sleep(delay)
                 delay *= 2
 
-    async def anchor_fetch(self) -> Optional[int]:
-        return await self.client.fetch_storage_anchor(0)
+    async def anchor_fetch(self) -> Optional[tuple[int, str]]:
+        record = await self.client.fetch_storage_anchor_record(0)
+        return record
 
     async def send_frame(self, frame: bytes) -> None:
         envelope = json.loads(frame.decode("utf-8"))

@@ -249,15 +249,17 @@ class _FlakyAnchorTransport(LoopbackTransportV4):
         self.fail_fetch = False
         self.fail_push = False
 
-    def anchor_fetch(self):  # sync (loopback-style)
+    def anchor_fetch(self):
         if self.fail_fetch:
             raise RuntimeError("anchor fetch outage")
         return super().anchor_fetch()
 
-    def anchor_push(self, seq: int) -> None:
+    def anchor_push(
+        self, expected_previous_sequence: int, new_sequence: int, digest_hex: str
+    ) -> None:
         if self.fail_push:
             raise RuntimeError("anchor push outage")
-        return super().anchor_push(seq)
+        return super().anchor_push(expected_previous_sequence, new_sequence, digest_hex)
 
 
 class TestRT03AnchorOutages:
@@ -660,6 +662,112 @@ class TestRT03SeqTamper:
             snap["seq"] = 999999  # attacker bumps seq to bypass anchor lag check
             b_store.save("self:device_snapshot", json.dumps(snap).encode())
             with pytest.raises(SibnaError):
+                await Sibna.create(
+                    seed=BOB_SEED,
+                    transport=_lb(hub, BOB_SEED),
+                    wire=4,
+                    use_pq=False,
+                    store=b_store,
+                )
+        finally:
+            await alice.close()
+
+
+class TestRT03AnchorConcurrency:
+    """Test that two independent clients cannot both commit different
+    snapshots at the same anchor sequence (digest-bound CAS)."""
+
+    async def test_two_clients_same_sequence_different_snapshots_only_one_wins(self):
+        """Two independent Sibna instances for the SAME identity, running
+        against the same hub, try to push the SAME sequence with different
+        snapshots. The digest-bound CAS must accept exactly one and reject
+        the other.
+
+        We test the CAS logic directly at the anchor level to avoid the
+        Sibna.create() anchor fetch that would advance expected_previous.
+        """
+        hub = LoopbackHubV4()
+        identity_hex = derive_identity_keys(BOB_SEED)[0].public_key.hex()
+
+        # Simulate two clients both trying to commit seq=1 with different digests
+        # Client 1 pushes seq=1 with digest1
+        transport1 = _lb(hub, BOB_SEED)
+        transport1.anchor_push(0, 1, "a" * 64)  # digest1
+
+        # Verify anchor is at seq=1 with digest1
+        anchor = hub._anchors.get(identity_hex)
+        assert anchor == (1, "a" * 64)
+
+        # Client 2 tries to push seq=1 with DIFFERENT digest2
+        transport2 = _lb(hub, BOB_SEED)
+        with pytest.raises(RuntimeError, match="anchor conflict"):
+            transport2.anchor_push(0, 1, "b" * 64)  # digest2 - should conflict
+
+        # Anchor must still have client1's digest
+        anchor = hub._anchors.get(identity_hex)
+        assert anchor == (1, "a" * 64), "Anchor must retain first client's digest"
+
+    async def test_direct_anchor_cas_rejects_conflicting_digest_at_same_sequence(self):
+        """Direct test of the anchor CAS: pushing (seq=1, digest1) then
+        (seq=1, digest2) must reject the second with 'anchor conflict'.
+        This is the core RT-03 requirement: digest-bound CAS."""
+        hub = LoopbackHubV4()
+        identity_hex = derive_identity_keys(BOB_SEED)[0].public_key.hex()
+
+        t1 = _lb(hub, BOB_SEED)
+        t2 = _lb(hub, BOB_SEED)
+
+        # First commit: seq=1, digest="1"*64
+        t1.anchor_push(0, 1, "1" * 64)
+        assert hub._anchors[identity_hex] == (1, "1" * 64)
+
+        # Second commit: same seq=1, different digest="2"*64 - MUST FAIL
+        with pytest.raises(RuntimeError, match="anchor conflict"):
+            t2.anchor_push(0, 1, "2" * 64)
+
+        # Anchor unchanged
+        assert hub._anchors[identity_hex] == (1, "1" * 64)
+
+        # Idempotent retry with SAME digest must succeed (no-op)
+        t1.anchor_push(1, 1, "1" * 64)
+        assert hub._anchors[identity_hex] == (1, "1" * 64)
+
+        # Next valid commit: seq=2 with any digest
+        t2.anchor_push(1, 2, "2" * 64)
+        assert hub._anchors[identity_hex] == (2, "2" * 64)
+
+
+class TestRT03AnchorDigestMismatch:
+    """Test that a valid snapshot with wrong digest (vs anchor) is rejected."""
+
+    async def test_snapshot_digest_mismatch_anchor_refused_at_load(self):
+        """A correctly signed snapshot that doesn't match the server anchor's
+        digest must be rejected at startup."""
+        hub, alice, bob, _, b_store = await _pair(use_pq=False)
+        try:
+            await alice.send(bob.identity_hex, b"m1")
+            assert (await bob.receive(timeout=5)).data == b"m1"
+            await bob.close()
+
+            # Attacker: modify snapshot content but keep valid signature
+            # This simulates a rollback to a DIFFERENT state at the same sequence
+            raw = b_store.load("self:device_snapshot")
+            snap = json.loads(raw.decode())
+            # Change session data (adds a fake session) but keep same seq
+            snap["sessions"]["deadbeef"] = {"fake": "data"}
+            # Re-sign with the correct key (attacker has the key in this threat model)
+            # IMPORTANT: Must pop 'sig' first, like the real signing code does
+            sig_hex = snap.pop("sig", None)
+            payload = json.dumps(snap, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            from sibna import Ed25519KeyPair
+
+            ed, _ = derive_identity_keys(BOB_SEED)
+            snap["sig"] = ed.sign(payload).hex()
+            b_store.save("self:device_snapshot", json.dumps(snap).encode())
+
+            # Now the snapshot has a DIFFERENT digest than what's in the anchor
+            # Load should fail with digest mismatch
+            with pytest.raises(SibnaError, match="digest mismatch"):
                 await Sibna.create(
                     seed=BOB_SEED,
                     transport=_lb(hub, BOB_SEED),

@@ -232,6 +232,7 @@ class Sibna:
         self._snapshot_loaded: bool = False
         self._has_snapshot: bool = False
         self._anchor_remote_seq: int = 0
+        self._anchor_digest_hex: Optional[str] = None
         self._persist_lock = asyncio.Lock()
         self._receive_lock = asyncio.Lock()
         self._send_locks: dict[str, asyncio.Lock] = {}
@@ -496,12 +497,16 @@ class Sibna:
             res = fetch()
             if asyncio.iscoroutine(res):
                 res = await res
-            if isinstance(res, int):
-                self._anchor_remote_seq = max(self._anchor_remote_seq, res)
-                return True
-            return False  # None / unexpected payload: NOT a successful fetch
+            if isinstance(res, tuple) and len(res) == 2:
+                seq, digest_hex = res
+                if isinstance(seq, int) and isinstance(digest_hex, str):
+                    self._anchor_remote_seq = max(self._anchor_remote_seq, seq)
+                    self._anchor_digest_hex = digest_hex
+                    return True
+                return False  # None / unexpected payload: NOT a successful fetch
         except Exception:
             return False
+        return False  # fetch returned unexpected type
 
     def _load_snapshot_sync(self) -> None:
         """Load + verify the unified device snapshot (RT-03/RT-05).
@@ -538,10 +543,21 @@ class Sibna:
         if not sig_ok:
             raise SibnaError("device snapshot signature invalid (tampered); refusing load")
         seq = int(snap.get("seq", 0))
+        # Verify snapshot digest against anchor (RT-03)
+        payload = json.dumps(snap, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        snapshot_digest = hashlib.sha256(payload).digest()
+        snapshot_digest_hex = snapshot_digest.hex()
         if seq < self._anchor_remote_seq:
             raise SibnaError(
                 "device snapshot rollback detected: seq "
                 f"{seq} < anchor {self._anchor_remote_seq}; refusing stale state"
+            )
+        # If we have an anchor with a digest, verify it matches the snapshot
+        anchor_digest = getattr(self, "_anchor_digest_hex", None)
+        if anchor_digest is not None and snapshot_digest_hex != anchor_digest:
+            raise SibnaError(
+                "device snapshot digest mismatch: snapshot "
+                f"{snapshot_digest_hex} != anchor {anchor_digest}; refusing load"
             )
         self._snapshot_seq = seq
         for peer_hex, state in (snap.get("sessions") or {}).items():
@@ -587,11 +603,14 @@ class Sibna:
         }
         payload = json.dumps(snap, sort_keys=True, separators=(",", ":")).encode("utf-8")
         snap["sig"] = self._identity.sign(payload).hex()
+        # Compute snapshot digest for anchor binding (RT-03)
+        snapshot_digest = hashlib.sha256(payload).digest()
+        snapshot_digest_hex = snapshot_digest.hex()
         # Phase 1: anchor commit (confirmed) BEFORE the local write.
         push = getattr(self._transport, "anchor_push", None)
         if callable(push):
             try:
-                res = push(seq)
+                res = push(self._snapshot_seq, seq, snapshot_digest_hex)
                 if asyncio.iscoroutine(res):
                     await res
             except Exception as exc:
@@ -602,6 +621,8 @@ class Sibna:
         self._store.save(self._SNAPSHOT_KEY, json.dumps(snap).encode("utf-8"))
         self._snapshot_seq = seq
         self._has_snapshot = True
+        # Update anchor digest after successful commit
+        self._anchor_digest_hex = snapshot_digest_hex
 
     async def _save_session(self, peer_hex: str, session: Session) -> None:
         """Register the session in memory and persist the unified snapshot

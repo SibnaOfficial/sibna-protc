@@ -88,6 +88,60 @@ impl RedbTree {
         Ok(accepted)
     }
 
+    /// Atomic anchor commit (RT-03 final-review): the stored record is
+    /// `(sequence: u64 LE) || (snapshot_digest: 32 bytes)` (40 bytes;
+    /// legacy 8-byte records read as seq with an all-zero digest).
+    /// Rules, all inside ONE write transaction:
+    /// - no record: accept iff `expected_previous == 0 && new_sequence == 1`;
+    /// - record `(s, d)`: idempotent retry iff `new_sequence == s` and
+    ///   `digest == d` (no write); otherwise accept iff
+    ///   `s == expected_previous && new_sequence == expected_previous + 1`.
+    ///
+    /// Returns true on committed/idempotent-accepted, false on conflict.
+    pub fn commit_anchor_record(
+        &self,
+        key: impl AsRef<[u8]>,
+        expected_previous: u64,
+        new_sequence: u64,
+        digest: &[u8; 32],
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let write_txn = self.db.begin_write()?;
+        let accepted = {
+            let mut table = write_txn.open_table(self.table_def())?;
+            let current: Option<Vec<u8>> = table.get(key.as_ref())?.map(|g| g.value().to_vec());
+            let (cur_seq, cur_digest): (u64, [u8; 32]) = match &current {
+                None => (0, [0u8; 32]),
+                Some(v) if v.len() == 8 => (
+                    u64::from_le_bytes(v.as_slice().try_into().unwrap_or([0u8; 8])),
+                    [0u8; 32],
+                ),
+                Some(v) if v.len() == 40 => {
+                    let seq = u64::from_le_bytes(v[0..8].try_into().unwrap_or([0u8; 8]));
+                    let mut d = [0u8; 32];
+                    d.copy_from_slice(&v[8..40]);
+                    (seq, d)
+                }
+                Some(_) => (u64::MAX, [0u8; 32]), // malformed: never matches
+            };
+            let has_record = current.is_some();
+            if has_record && new_sequence == cur_seq && *digest == cur_digest {
+                true // idempotent retry: exact same commit offered again
+            } else if cur_seq == expected_previous && new_sequence == expected_previous + 1 {
+                let mut record = Vec::with_capacity(40);
+                record.extend_from_slice(&new_sequence.to_le_bytes());
+                record.extend_from_slice(digest);
+                table.insert(key.as_ref(), record.as_slice())?;
+                true
+            } else {
+                false
+            }
+        };
+        if accepted {
+            write_txn.commit()?;
+        }
+        Ok(accepted)
+    }
+
     /// Atomically increment a u64-LE counter if the result stays within
     /// `max`. Single write transaction (RT-09 quota race fix): returns the
     /// new value, or None without writing when the cap would be exceeded.

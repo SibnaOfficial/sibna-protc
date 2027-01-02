@@ -714,8 +714,14 @@ struct StorageAnchorPushRequest {
     user_id: String,
     /// Device ID (u64, decimal)
     device_id: u64,
-    /// Monotonic sequence number
+    /// Monotonic sequence number being committed
     sequence_number: u64,
+    /// Sequence the client believes is currently anchored (RT-03 CAS).
+    #[serde(default)]
+    expected_previous_sequence: u64,
+    /// SHA-256 (hex, 64 chars) of the canonical signed snapshot (RT-03).
+    #[serde(default)]
+    snapshot_digest: String,
 }
 
 /// Response for storage anchor fetch
@@ -723,6 +729,9 @@ struct StorageAnchorPushRequest {
 struct StorageAnchorFetchResponse {
     /// Stored sequence number (if any)
     sequence_number: Option<u64>,
+    /// Stored snapshot digest (hex) bound to the sequence (RT-03).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_digest: Option<String>,
 }
 
 /// Domain separator for storage-anchor device registration signatures.
@@ -828,16 +837,29 @@ async fn storage_anchor_push_handler(
         }
     }
 
+    // RT-03: digest-bound CAS commit. The sequence alone is NOT enough:
+    // two different snapshots at the same next sequence must not both win.
+    let digest_bytes: [u8; 32] = match hex::decode(&req.snapshot_digest) {
+        Ok(b) if b.len() == 32 => b.try_into().unwrap_or([0u8; 32]),
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "snapshot_digest must be 64 hex chars (SHA-256 of signed snapshot)",
+            )
+                .into_response();
+        }
+    };
     let key = format!("{}:{}", req.user_id, req.device_id);
-    match state
-        .db
-        .tree_storage_counter
-        .cas_max_u64(key.as_bytes(), req.sequence_number)
-    {
+    match state.db.tree_storage_counter.commit_anchor_record(
+        key.as_bytes(),
+        req.expected_previous_sequence,
+        req.sequence_number,
+        &digest_bytes,
+    ) {
         Ok(true) => StatusCode::OK.into_response(),
         Ok(false) => (
             StatusCode::CONFLICT,
-            "Sequence regression rejected — anchor is monotonic",
+            "anchor conflict: stale/regressive or conflicting commit rejected",
         )
             .into_response(),
         Err(e) => {
@@ -867,14 +889,25 @@ async fn storage_anchor_fetch_handler(
 
     match state.db.tree_storage_counter.get(key.as_bytes()) {
         Ok(Some(bytes)) if bytes.len() == 8 => {
+            // Legacy sequence-only record: no digest bound.
             let seq = u64::from_le_bytes(bytes.try_into().unwrap_or([0u8; 8]));
             Json(StorageAnchorFetchResponse {
                 sequence_number: Some(seq),
+                snapshot_digest: None,
+            })
+            .into_response()
+        }
+        Ok(Some(bytes)) if bytes.len() == 40 => {
+            let seq = u64::from_le_bytes(bytes[0..8].try_into().unwrap_or([0u8; 8]));
+            Json(StorageAnchorFetchResponse {
+                sequence_number: Some(seq),
+                snapshot_digest: Some(hex::encode(&bytes[8..40])),
             })
             .into_response()
         }
         Ok(_) => Json(StorageAnchorFetchResponse {
             sequence_number: None,
+            snapshot_digest: None,
         })
         .into_response(),
         Err(e) => {

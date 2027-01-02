@@ -327,7 +327,17 @@ pub async fn run_server(
         .route("/v4/prekeys/:user_id", get(fetch_prekey_v4_handler))
         .route("/ws", get(ws::ws_handler))
         .merge(protected)
-        .layer(TraceLayer::new_for_http())
+        // RT-07: span carries method + path ONLY (no query string), so
+        // capability tokens never reach request logs even at DEBUG.
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<axum::body::Body>| {
+                tracing::debug_span!(
+                    "request",
+                    method = %req.method(),
+                    path = %req.uri().path()
+                )
+            }),
+        )
         .layer(RequestBodyLimitLayer::new(21 * 1024 * 1024)); // 21 MB to allow for large-test payloads
     if let Some(cors) = cors_layer {
         app = app.layer(cors);
@@ -1165,41 +1175,28 @@ async fn issue_rate_tokens_v4_handler(
     }
     let epoch_day = (v4_now_unix() / 86_400) as u64;
     let quota_key = format!("quota4:{}:{epoch_day}", claims.sub);
-    let current: u64 = state
-        .db
-        .tree_dedup
-        .get(quota_key.as_bytes())
-        .ok()
-        .flatten()
-        .and_then(|b| {
-            if b.len() == 8 {
-                u64::from_le_bytes(b.try_into().unwrap_or([0u8; 8])).into()
-            } else {
-                None
-            }
-        })
-        .unwrap_or(0);
-    if current + payload.commitments.len() as u64 > RATE_TOKEN_QUOTA_PER_EPOCH {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate token quota exceeded for epoch",
-        )
-            .into_response();
+    // RT-09: quota check + increment atomically (single write txn), so
+    // concurrent issuance cannot overshoot the epoch quota.
+    match state.db.tree_dedup.incr_u64_if_le(
+        quota_key.as_bytes(),
+        payload.commitments.len() as u64,
+        RATE_TOKEN_QUOTA_PER_EPOCH,
+    ) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate token quota exceeded for epoch",
+            )
+                .into_response();
+        }
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
     for c in &payload.commitments {
         let key = format!("rate:{c}");
         if state.db.tree_dedup.insert(key.as_bytes(), b"1").is_err() {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
-    }
-    let new_count = current + payload.commitments.len() as u64;
-    if state
-        .db
-        .tree_dedup
-        .insert(quota_key.as_bytes(), &new_count.to_le_bytes())
-        .is_err()
-    {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     (
         StatusCode::OK,
@@ -1359,34 +1356,33 @@ async fn send_message_v4_handler(
         }
         _ => return (StatusCode::NOT_FOUND, "unknown mailbox token").into_response(),
     }
-    // Dedup scoped to mailbox+message, 48h window (after token spend).
-    let dedup_key = format!("dedup4:{token_id}:{}", envelope.message_id);
-    if let Ok(Some(existing)) = state.db.tree_dedup.get(dedup_key.as_bytes()) {
-        if existing.len() == 8 {
-            let ts = i64::from_le_bytes(existing.try_into().unwrap_or([0u8; 8]));
-            if ts > now - 48 * 3600 {
-                return (StatusCode::CONFLICT, "duplicate message_id").into_response();
-            }
-        }
-    }
+    // RT-10: never persist the raw mailbox capability token inside the
+    // stored envelope — replace it with its SHA-256 token_id (the queue
+    // key already uses the hash; the fetching client re-injects the raw
+    // token it presented, which sealed-sender AD verification needs).
+    envelope.mailbox_token = token_id.clone();
     envelope.ts = now; // server re-stamps (authentication via sealed AD)
+    let dedup_key = format!("dedup4:{token_id}:{}", envelope.message_id);
     let queue_key = format!("v4q:{token_id}:{}", envelope.message_id);
     let stored = match serde_json::to_vec(&envelope) {
         Ok(v) => v,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    if state
-        .db
-        .tree_queue
-        .insert(queue_key.as_bytes(), &stored)
-        .is_err()
-    {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    // RT-09: dedup check + queue insert atomically in one write txn, so
+    // concurrent duplicates cannot both be accepted.
+    match state.db.insert_queue_with_dedup(
+        dedup_key.as_bytes(),
+        &now.to_le_bytes(),
+        queue_key.as_bytes(),
+        &stored,
+        now,
+    ) {
+        Ok(true) => {}
+        Ok(false) => {
+            return (StatusCode::CONFLICT, "duplicate message_id").into_response();
+        }
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
-    let _ = state
-        .db
-        .tree_dedup
-        .insert(dedup_key.as_bytes(), &now.to_le_bytes());
     info!("v4 message queued for mailbox {}", &token_id[..8]);
     (
         StatusCode::ACCEPTED,
@@ -1395,18 +1391,18 @@ async fn send_message_v4_handler(
         .into_response()
 }
 
-#[derive(Deserialize)]
-struct InboxV4Query {
-    token: String,
-}
-
 async fn inbox_v4_handler(
     State(state): State<AppState>,
-    axum::extract::Query(q): axum::extract::Query<InboxV4Query>,
+    headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
-    // Capability fetch: possession of the raw mailbox token is authority.
+    // Capability fetch (RT-07): the raw mailbox token travels in a header,
+    // NEVER in the URL query (query strings land in access logs/proxies).
     // The server hashes it immediately; raw tokens are never stored/logged.
-    let token_bytes: Vec<u8> = match hex::decode(&q.token) {
+    let token_hex = headers
+        .get("x-sibna-mailbox-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let token_bytes: Vec<u8> = match hex::decode(token_hex) {
         Ok(b) if b.len() == 32 => b,
         _ => return (StatusCode::BAD_REQUEST, "invalid token").into_response(),
     };

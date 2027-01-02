@@ -346,14 +346,22 @@ class Sibna:
         self._sealed_priv = _derive_keypair(_SEALED_DOMAIN, seed)
         epoch = current_mailbox_epoch()
         tokens = [mailbox_token(self._mailbox_secret, epoch, i) for i in range(16)]
-        token_hexes = [t.hex() for t in tokens]
-
+        # RT-08: register + poll a 7-epoch window (current and the six
+        # previous days, matching the server's 7-day grace) so messages
+        # addressed to prior-epoch tokens are not stranded after restart
+        # or midnight rollover. Tokens derive deterministically, so past
+        # epochs can always be re-registered by the owner.
+        window_tokens: list[bytes] = []
         register = getattr(self._transport, "register_mailboxes", None)
-        if callable(register):
-            await register([mailbox_token_id(t) for t in tokens], epoch)
+        for past in range(6, -1, -1):
+            ep = epoch - past
+            batch = [mailbox_token(self._mailbox_secret, ep, i) for i in range(16)]
+            window_tokens.extend(batch)
+            if callable(register):
+                await register([mailbox_token_id(t) for t in batch], ep)
         subscribe = getattr(self._transport, "register_mailbox_tokens", None)
         if callable(subscribe):
-            await subscribe(token_hexes)
+            await subscribe([t.hex() for t in window_tokens])
 
         # Rate-token stockpile (bearer secrets; persisted only if allowed).
         if self._secrets_allowed():

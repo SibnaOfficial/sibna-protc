@@ -88,6 +88,43 @@ impl RedbTree {
         Ok(accepted)
     }
 
+    /// Atomically increment a u64-LE counter if the result stays within
+    /// `max`. Single write transaction (RT-09 quota race fix): returns the
+    /// new value, or None without writing when the cap would be exceeded.
+    pub fn incr_u64_if_le(
+        &self,
+        key: impl AsRef<[u8]>,
+        delta: u64,
+        max: u64,
+    ) -> Result<Option<u64>, Box<dyn std::error::Error + Send + Sync>> {
+        let write_txn = self.db.begin_write()?;
+        let result = {
+            let mut table = write_txn.open_table(self.table_def())?;
+            let current: u64 = table
+                .get(key.as_ref())?
+                .and_then(|g| {
+                    let v = g.value();
+                    if v.len() == 8 {
+                        u64::from_le_bytes(v.try_into().unwrap_or([0u8; 8])).into()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            match current.checked_add(delta) {
+                Some(new) if new <= max => {
+                    table.insert(key.as_ref(), new.to_le_bytes().as_ref())?;
+                    Some(new)
+                }
+                _ => None,
+            }
+        };
+        if result.is_some() {
+            write_txn.commit()?;
+        }
+        Ok(result)
+    }
+
     /// Insert or overwrite a key-value pair.
     /// Opens a short-lived write transaction and commits immediately.
     pub fn insert(
@@ -234,4 +271,45 @@ pub(crate) fn open_db(
         tree_storage_counter: make(TableKind::StorageCounter),
         tree_device_links: make(TableKind::DeviceLinks),
     })
+}
+
+impl DbState {
+    /// Atomically check-and-insert a dedup marker AND queue entry in ONE
+    /// write transaction spanning both tables (RT-09). Returns true iff
+    /// both were inserted; false iff a fresh dedup marker already existed
+    /// (duplicate within the 48h window) — in that case nothing is written.
+    pub fn insert_queue_with_dedup(
+        &self,
+        dedup_key: &[u8],
+        dedup_val: &[u8],
+        queue_key: &[u8],
+        queue_val: &[u8],
+        now_unix: i64,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let write_txn = self.db.begin_write()?;
+        let inserted = {
+            let mut dedup = write_txn.open_table(T_DEDUP)?;
+            let duplicate = match dedup.get(dedup_key)? {
+                Some(existing) => {
+                    let v = existing.value();
+                    v.len() == 8
+                        && i64::from_le_bytes(v.try_into().unwrap_or([0u8; 8]))
+                            > now_unix - 48 * 3600
+                }
+                None => false,
+            };
+            if duplicate {
+                false
+            } else {
+                dedup.insert(dedup_key, dedup_val)?;
+                let mut queue = write_txn.open_table(T_QUEUE)?;
+                queue.insert(queue_key, queue_val)?;
+                true
+            }
+        };
+        if inserted {
+            write_txn.commit()?;
+        }
+        Ok(inserted)
+    }
 }

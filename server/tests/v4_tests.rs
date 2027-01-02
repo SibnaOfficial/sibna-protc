@@ -232,10 +232,11 @@ async fn v4_end_to_end_mailbox_flow_and_server_view() {
         .unwrap();
     assert_eq!(resp.status(), 409, "duplicate message_id deduped");
 
-    // Bob fetches by mailbox capability and opens the sealed sender.
+    // Bob fetches by mailbox capability (header, RT-07) and opens the sealed sender.
+    // RT-10: the stored envelope's mailbox_token is the token_id HASH, not raw.
     let resp = client
         .get(format!("{base}/v4/mailbox/inbox"))
-        .query(&[("token", hex::encode(token))])
+        .header("x-sibna-mailbox-token", hex::encode(token))
         .send()
         .await
         .unwrap();
@@ -254,6 +255,7 @@ async fn v4_end_to_end_mailbox_flow_and_server_view() {
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 1);
     let got: EnvelopeV4 = serde_json::from_value(messages[0].clone()).unwrap();
+    assert_eq!(got.mailbox_token, token_id, "stored envelope must carry only the token hash (RT-10)");
     let opened = sibna_core::wire_v4::open_sender(
         &got.sealed_sender.to_box().unwrap(),
         &bob_sealed_priv,
@@ -268,10 +270,154 @@ async fn v4_end_to_end_mailbox_flow_and_server_view() {
     // Second fetch is empty (delete-on-fetch).
     let resp = client
         .get(format!("{base}/v4/mailbox/inbox"))
-        .query(&[("token", hex::encode(token))])
+        .header("x-sibna-mailbox-token", hex::encode(token))
         .send()
         .await
         .unwrap();
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["count"], 0);
+}
+
+#[tokio::test]
+async fn v4_dedup_race_exactly_one_accepted() {
+    // RT-09 regression: parallel sends with the same message_id (distinct
+    // rate tokens) must yield exactly one 202 — dedup check+insert atomic.
+    let (addr, _unused) = spawn_server().await;
+    let base = format!("http://{addr}");
+    let client = Client::new();
+    let bob_signing = SigningKey::from_bytes(&[7u8; 32]);
+    let bob_ed = bob_signing.verifying_key().to_bytes();
+    let bob_hex = hex::encode(bob_ed);
+    let bob_jwt = mock_jwt(&bob_hex);
+    let alice_signing = SigningKey::from_bytes(&[3u8; 32]);
+    let alice_ed = alice_signing.verifying_key().to_bytes();
+
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    let epoch = now / 86_400;
+    let token = mailbox_token(&[0x42u8; 32], epoch, 0);
+    let resp = client
+        .post(format!("{base}/v4/mailboxes/register"))
+        .bearer_auth(&bob_jwt)
+        .json(&json!({ "token_hashes": [mailbox_token_id(&token)], "epoch": epoch }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let mut handles = Vec::new();
+    let mut commitments = Vec::new();
+    for i in 0u8..8 {
+        let (_t, c) = rate_token_and_commitment(0xC0 + i);
+        commitments.push(c);
+    }
+    let resp = client
+        .post(format!("{base}/v4/tokens/issue"))
+        .bearer_auth(&bob_jwt)
+        .json(&json!({ "commitments": commitments }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let bob_sealed_pub = PublicKey::from(&StaticSecret::from([9u8; 32])).to_bytes();
+    let message_id = [0x66u8; 16];
+    let payload = b"race";
+    let sealed = seal_sender(
+        &bob_sealed_pub,
+        &token,
+        &message_id,
+        payload,
+        &SealedSenderPlaintext {
+            sender_ed: alice_ed,
+            sender_x25519: [0x66; 32],
+            sender_device: 0,
+            sender_signing: alice_ed,
+            expiry: now + 3600,
+        },
+        &alice_signing,
+        &bob_ed,
+    )
+    .unwrap();
+    for i in 0u8..8 {
+        let (tok, _c) = rate_token_and_commitment(0xC0 + i);
+        let env = EnvelopeV4 {
+            v: 4,
+            mailbox_token: hex::encode(token),
+            message_id: hex::encode(message_id),
+            payload_hex: hex::encode(payload),
+            kem_ct_hex: None,
+            sealed_sender: SealedSenderJson::from(&sealed),
+            rate_token: tok,
+            profile: 0,
+            ts: 0,
+            compressed: false,
+        };
+        let client2 = client.clone();
+        let url2 = base.clone();
+        handles.push(tokio::spawn(async move {
+            client2
+                .post(format!("{url2}/v4/messages/send"))
+                .json(&env)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }));
+    }
+    let mut statuses = Vec::new();
+    for h in handles {
+        statuses.push(h.await.unwrap());
+    }
+    statuses.sort_unstable();
+    assert_eq!(
+        statuses,
+        vec![202, 409, 409, 409, 409, 409, 409, 409],
+        "exactly one concurrent duplicate may be accepted"
+    );
+}
+
+#[tokio::test]
+async fn v4_rate_token_quota_atomic_under_concurrency() {
+    // Suspicion check (now regression): parallel issuance for one account
+    // must never exceed the epoch quota (atomic incr).
+    let (addr, _unused) = spawn_server().await;
+    let base = format!("http://{addr}");
+    let client = Client::new();
+    let signing = SigningKey::from_bytes(&[5u8; 32]);
+    let jwt = mock_jwt(&hex::encode(signing.verifying_key().to_bytes()));
+
+    let mut handles = Vec::new();
+    for batch in 0u8..8 {
+        let mut commitments = Vec::new();
+        for j in 0u32..200 {
+            let mut hasher = Sha256::new();
+            hasher.update(b"SibnaRateTokenV4");
+            hasher.update((batch as u32 * 1000 + j).to_le_bytes());
+            commitments.push(hex::encode(hasher.finalize()));
+        }
+        let client2 = client.clone();
+        let url2 = base.clone();
+        let jwt2 = jwt.clone();
+        handles.push(tokio::spawn(async move {
+            client2
+                .post(format!("{url2}/v4/tokens/issue"))
+                .bearer_auth(&jwt2)
+                .json(&json!({ "commitments": commitments }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }));
+    }
+    let mut ok_count = 0;
+    for h in handles {
+        if h.await.unwrap() == 200 {
+            ok_count += 1;
+        }
+    }
+    // 8 batches * 200 = 1600 offered; quota 1024 -> at most 5 batches (1000).
+    assert!(ok_count <= 5, "quota overshoot: {ok_count} batches accepted");
+    assert!(ok_count >= 1);
 }

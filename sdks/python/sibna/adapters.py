@@ -382,13 +382,19 @@ class RelayTransportV4:
             if self._buffer:
                 return json.dumps(self._buffer.pop(0)).encode("utf-8")
             for token in self._tokens:
+                # RT-07: capability token travels in a header, never the URL.
                 data = await self.client._request(
                     "GET",
                     "/v4/mailbox/inbox",
-                    params={"token": token},
                     auth=False,
+                    extra_headers={"x-sibna-mailbox-token": token},
                 )
                 messages = data.get("messages") or []
+                # RT-10: server stores only the token_id hash in the
+                # envelope; re-inject the raw token we presented (sealed
+                # AD verification at the receiver needs the raw value).
+                for env in messages:
+                    env["mailbox_token"] = token
                 self._buffer.extend(messages)
                 if self._buffer:
                     break

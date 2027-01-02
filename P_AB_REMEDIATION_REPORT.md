@@ -13,15 +13,15 @@
 |---|---|---|---|---|
 | RT-01 | Sealed-sender impersonation (critical) | `11d1403` | `TestRT01Impersonation` (Eve→Bob as Alice now times out, never delivered); Rust `sealed_sender_roundtrip...` forged-signer case | **Closed** |
 | RT-02 | Malformed/replayed frames crashed `receive()` | `063b3ba` | `TestRT02MalformedFramesDropped` (re-sealed tamper dropped, next genuine delivered; drop counters + >100/s flood guard) | **Closed** |
-| RT-03 | Session-state rollback replay | `d8cf193` | `TestRT03Rollback` (embedded seq < independent anchor → `SibnaError`, stale session refused). Anchor: loopback hub / server storage-anchor (device 0), independent of the SessionStore backup | **Closed** (single-device facade assumption documented) |
+| RT-03 | Session-state rollback replay | `d8cf193`, `2e2c164` | Unified signed device snapshot + confirmed anchor push (final-review redesign); `TestRT03Rollback` (startup refusal), `TestRT03SeqTamper`, `TestRT03AnchorOutages`, `TestThreePartySnapshotRestore` | **Closed** (see Final-review hardening) |
 | RT-04 | Fragment reassembly unbounded | `063b3ba` | `TestRT04FragmentBounds` (≤8 concurrent sets) + sender-side caps (≤1024 frags, ≤64 MiB), chunk/per-peer/global byte caps, 120 s TTL, conflict rejection | **Closed** |
-| RT-05 | Deterministic OPK republication/reuse | `87a2ef7` | `TestRT05OpkNotRepublished` (consumed OPK never republished after recreate; responder-side single-use enforced; loopback claim-delete mirrors relay) | **Closed** (pool exhaustion falls back to SPK-only bundle, documented) |
+| RT-05 | Deterministic OPK republication/reuse | `87a2ef7`, `2e2c164` | `TestRT05OpkNotRepublished`, `TestRT05CrashAndRollback` (crash-after-consume + rollback-restore refusal), Rust `v4_bundle_claim_atomic_under_concurrency` (exactly one claim winner); consumption inside the RT-03 signed snapshot/anchor regime | **Closed** (pool exhaustion falls back to SPK-only bundle, documented) |
 | RT-06 | PQ first-message loss wedges session | `063b3ba` | `TestRT06PqFirstLossRecovery` (dropped first frame → second message establishes) | **Closed** |
 | RT-07 | Mailbox token in URL → DEBUG logs | `8c1a59e` | Token now via `X-Sibna-Mailbox-Token` header; TraceLayer spans carry path only. Re-run of debug-log probe: token absent | **Closed** |
 | RT-08 | Prior-epoch mailbox stranding | `8c1a59e` | Facade registers+polls a 7-epoch window (owner-derivable tokens); live probe re-run delivers | **Closed** |
 | RT-09 | Dedup race (4/8 accepted) | `8c1a59e` | Rust `v4_dedup_race_exactly_one_accepted` + quota atomicity test; live re-run: `[202, 409×7]` | **Closed** |
 | RT-10 | Raw mailbox token in stored queue value | `8c1a59e` | Server stores only `token_id` hash in envelope (asserted in Rust v4 test); client re-injects presented raw token for sealed AD. DB re-scan: raw hex absent (raw bytes remain only inside the public signed bundle, by design) | **Closed** |
-| RT-11 | No v4 fuzz coverage | `a03f095` | New targets `fuzz_wire_v4_bundle/sealed/header` registered in `core/fuzz/Cargo.toml` and added to the nightly CI fuzz job; Python fragment-storm invariant test. **Not executed locally** (no nightly toolchain here; first CI run is the compiler gate) | **Open — verification pending CI** |
+| RT-11 | No v4 fuzz coverage | `a03f095`, `be55e4e`, `f80e2b6` | **Correction (final review):** the earlier "success" runs used `-runs=0` (compile/init only) and do NOT count as fuzzing. Fixed in `be55e4e`: `-max_total_time=30 -runs=-1` (real mutation) + committed seed corpora (valid+malformed per v4 target). Run **53288532225** on `f80e2b6` executed real mutation fuzzing: crypto_encrypt 456,109 runs/31s, ratchet_decrypt 40,033/31s, handshake_x3dh 9,145,345/31s, padding 6,661/31s, **wire_v4_bundle 235,647/31s (3 seeds), wire_v4_sealed 44,475/31s (3 seeds), wire_v4_header 346/31s (3 seeds)** — no crashes. Python fragment-storm invariant test also covers facade-side reassembly. | **Closed (real mutation evidence above)** |
 
 ## Suspicion investigations (post-fix)
 
@@ -110,8 +110,9 @@ covers drop×2 + duplicate redelivery).
 | 53238920877 | `f0fc06c` | success | failure (Kani only) |
 | 53241803627 | `47c1396` | success | failure (Kani only) |
 | 53243373295 | `7f72683` | success | failure (Kani only) |
-| 53246097095 | `d4a7881` | success (all 7 targets incl. 3 new v4) | failure (Kani only) |
-| final (this commit) | see `git rev-parse HEAD` | verified below in dispatch | Kani only (see below) |
+| 53246097095 | `d4a7881` | success — **but `-runs=0` compile-only (superseded, see RT-11 correction)** | failure (Kani only) |
+| 53288532225 | `f80e2b6` | **success — REAL mutation fuzzing** (30s/target table in RT-11 row) | failure (Kani + Python SDK ubuntu anchor-push flake, fixed in `02f387d`) |
+| final confirmation dispatch | this report's HEAD | verified after this commit; see run list on the branch | Kani only expected |
 
 Run URLs: `https://github.com/SibnaOfficial/sibna-protc/actions/runs/<id>`.
 
@@ -121,12 +122,38 @@ all failure incl. Kani). Root causes found during this review were
 infra-only (CBMC asset renamed upstream; `cargo kani --setup` flag
 removed; harness bins never declared; `kani` crate versions
 unresolvable from crates.io) plus a genuine upstream incompatibility:
-kani 0.69.0's library fails to compile (`KaniModelSimdBitmask`
-duplicate diagnostic / unknown `byte_str` feature) against current
-toolchains even pinned to its own beta. Five dispatched iterations
-document this progression; the remaining failure is upstream toolchain
-drift, tracked here as a separate infra item. All other 28 jobs —
-including **Fuzzing** — pass on the final HEAD.
+**correction — CI logs prove the verifier that actually ran was
+kani-verifier v0.68.0 built from revision
+`969f4648980a8e66cd0ca32fd3e714a55ac32cef`** (not a 0.69.0 release):
+its library still fails to compile (`KaniModelSimdBitmask` duplicate
+diagnostic, then unknown `byte_str` feature) against current
+toolchains. Seven dispatched iterations document this progression
+(CBMC install fixed, harness bins declared, git-tag lib dep, setup
+subcommand, env -u RUSTFLAGS); the remaining failure is upstream
+toolchain drift, tracked here as a separate infra item. All other
+28 jobs — including **Fuzzing with real mutation runs** — pass.
+
+## Final-review hardening (second pass, same branch)
+
+- **RT-03 redesign (unified snapshot):** per-peer files + global counter
+  falsely rejected healthy sessions saved earlier (counter advanced by
+  another peer's save). Replaced with ONE signed device snapshot
+  (all sessions + consumed OPKs + profiles + pending PQ + rate stock)
+  under a single monotonic seq, anchor-confirmed on every persist
+  (push awaited; failure raises — no fire-and-forget), fail-closed when
+  the anchor is unreachable with existing state, and fresh-install
+  adoption only for a genuinely empty store. Regression:
+  `TestRT03AnchorOutages` (fetch/push outage), `TestThreePartySnapshotRestore`
+  (Alice+Eve interleaved saves survive restart), `TestRT03SeqTamper`.
+- **RT-05 hardening:** OPK consumption now lives inside the same signed
+  snapshot/anchor regime (rollback to pre-consumption backup is refused
+  at startup), crash-after-consume does not republish, and the relay
+  claim is atomic single-winner (`v4_bundle_claim_atomic_under_concurrency`,
+  v3 handler fixed likewise). Regressions: `TestRT05CrashAndRollback`.
+- **RT-06 idempotence evidence:** drop×2 then establish, plus duplicate
+  redelivery dropped without corruption (`TestRT06PqFirstLossRecovery`
+  extended) — retries reuse one session/one `kem_ct`, responder
+  decapsulation is stateless, consumption only on authenticated decrypt.
 
 ## Residual risks explicitly NOT closed here
 

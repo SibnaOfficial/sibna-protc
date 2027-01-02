@@ -228,6 +228,8 @@ class Sibna:
         self._known_peers: set[str] = set()
         self._v4_features: int = 0
         self._consumed_opks: Optional[set[int]] = None
+        self._state_seq: Optional[int] = None
+        self._anchor_remote_seq: int = 0
 
     # ── Secret-storage gating ───────────────────────────────────────
 
@@ -305,6 +307,8 @@ class Sibna:
         if callable(authenticate):
             await authenticate()
         await transport.connect()
+        client._ensure_seq()
+        await client._refresh_anchor()  # RT-03 anchor high-water mark
 
         if wire == 4:
             await client._setup_wire4(seed)
@@ -428,12 +432,48 @@ class Sibna:
 
     # ── Session management (shared) ─────────────────────────────────
 
+    def _ensure_seq(self) -> int:
+        if self._state_seq is None:
+            raw = self._store.load("self:state_seq")
+            self._state_seq = int(raw.decode("ascii")) if raw else 0
+        return self._state_seq
+
+    async def _refresh_anchor(self) -> None:
+        """Fetch the transport-side monotonic anchor (RT-03). Loopback
+        transports answer synchronously; relay transports asynchronously.
+        Unavailable anchors degrade to the local sequence (documented)."""
+        fetch = getattr(self._transport, "anchor_fetch", None)
+        if not callable(fetch):
+            return
+        try:
+            res = fetch()
+            if asyncio.iscoroutine(res):
+                res = await res
+            if isinstance(res, int):
+                self._anchor_remote_seq = max(self._anchor_remote_seq, res)
+        except Exception:
+            pass
+
     def _save_session(self, peer_hex: str, session: Session) -> None:
         state = session.export_state(include_private_dh=self._secrets_allowed())
+        if not state:
+            return
+        seq = self._ensure_seq() + 1
+        self._state_seq = seq
+        self._store.save("self:state_seq", str(seq).encode("ascii"))
+        state["facade_seq"] = seq
         if self._wire == 4 and peer_hex in self._profiles:
             state["facade_profile"] = self._profiles[peer_hex]
-        if state:
-            self._store.save(peer_hex, json.dumps(state).encode("utf-8"))
+        self._store.save(peer_hex, json.dumps(state).encode("utf-8"))
+        # Push the new high-water mark to the independent anchor (RT-03).
+        push = getattr(self._transport, "anchor_push", None)
+        if callable(push):
+            try:
+                res = push(seq)
+                if asyncio.iscoroutine(res):
+                    asyncio.create_task(res)
+            except RuntimeError:
+                pass  # no running loop (direct constructor use)
 
     def _load_session(self, peer_hex: str) -> Optional[Session]:
         cached = self._sessions.get(peer_hex)
@@ -445,6 +485,15 @@ class Sibna:
         decoded = json.loads(raw.decode("utf-8"))
         if isinstance(decoded, dict) and "facade_profile" in decoded:
             self._profiles[peer_hex] = int(decoded.pop("facade_profile"))
+        # RT-03: embedded sequence must not lag the independent anchor.
+        embedded_seq = decoded.pop("facade_seq", None) if isinstance(decoded, dict) else None
+        if self._anchor_remote_seq and (
+            embedded_seq is None or int(embedded_seq) < self._anchor_remote_seq
+        ):
+            raise SibnaError(
+                "session state rollback detected: embedded seq "
+                f"{embedded_seq} < anchor {self._anchor_remote_seq}; refusing stale session"
+            )
         session = Session.import_state(decoded)
         self._sessions[peer_hex] = session
         return session
@@ -1029,6 +1078,7 @@ class Sibna:
         """Encrypt and send ``data`` (bytes/str/dict/list) to ``peer``."""
         if self._closed:
             raise SibnaError("Sibna client is closed")
+        await self._refresh_anchor()
         peer_hex = _peer_hex(peer)
         self._known_peers.add(peer_hex)
         if self._wire == 4:
@@ -1044,6 +1094,7 @@ class Sibna:
         """
         if self._closed:
             raise SibnaError("Sibna client is closed")
+        await self._refresh_anchor()  # RT-03: refresh anchor before loading state
         if self._wire == 4:
             return await self._receive_v4(timeout)
         return await self._receive_v3(timeout)

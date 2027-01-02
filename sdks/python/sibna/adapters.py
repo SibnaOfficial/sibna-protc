@@ -53,6 +53,10 @@ class LoopbackHub:
     def __init__(self) -> None:
         self._queues: Dict[str, "asyncio.Queue[bytes]"] = {}
         self._bundles: Dict[str, bytes] = {}
+        # RT-03 monotonic anchors live HERE (hub-side), deliberately outside
+        # any single facade's SessionStore so store snapshots/rollbacks
+        # cannot rewrite them.
+        self._anchors: Dict[str, int] = {}
 
     def queue_for(self, identity_hex: str) -> "asyncio.Queue[bytes]":
         q = self._queues.get(identity_hex)
@@ -75,7 +79,22 @@ class LoopbackHub:
         return self._bundles.pop(identity_hex, None)
 
 
-class LoopbackTransport:
+class _LoopbackAnchorMixin:
+    """Sync anchor surface shared by loopback transports (RT-03)."""
+
+    _hub: Any
+    identity_hex: str
+
+    def anchor_push(self, seq: int) -> None:
+        current = self._hub._anchors.get(self.identity_hex, 0)
+        if seq > current:
+            self._hub._anchors[self.identity_hex] = seq
+
+    def anchor_fetch(self) -> Optional[int]:
+        return self._hub._anchors.get(self.identity_hex)
+
+
+class LoopbackTransport(_LoopbackAnchorMixin):
     """In-process Transport + BundleDirectory endpoint bound to one identity."""
 
     def __init__(self, hub: LoopbackHub, identity_hex: str) -> None:
@@ -158,6 +177,16 @@ class RelayTransport:
         envelope = json.loads(frame.decode("utf-8"))
         await self.client.send(envelope["recipient_id"], envelope["payload_hex"])
 
+    # RT-03 anchor via the server storage-anchor API (device 0).
+    async def anchor_push(self, seq: int) -> None:
+        if not getattr(self, "_anchor_registered", False):
+            await self.client.register_storage_device(0)
+            self._anchor_registered = True
+        await self.client.push_storage_anchor(0, seq)
+
+    async def anchor_fetch(self) -> Optional[int]:
+        return await self.client.fetch_storage_anchor(0)
+
     async def recv_frame(self) -> bytes:
         envelope = await self._queue.get()
         return json.dumps(envelope).encode("utf-8")
@@ -189,6 +218,7 @@ class LoopbackHubV4:
     def __init__(self) -> None:
         self._queues_by_token: Dict[str, "asyncio.Queue[bytes]"] = {}
         self._bundles: Dict[str, bytes] = {}
+        self._anchors: Dict[str, int] = {}  # RT-03: hub-side monotonic anchors
 
     def bind_token(self, token_hex: str, queue: "asyncio.Queue[bytes]") -> None:
         self._queues_by_token[token_hex.lower()] = queue
@@ -209,7 +239,7 @@ class LoopbackHubV4:
         return self._bundles.pop(identity_hex.lower(), None)
 
 
-class LoopbackTransportV4:
+class LoopbackTransportV4(_LoopbackAnchorMixin):
     """In-process Wire v4 Transport + BundleDirectory (tests/embedding).
 
     Rate tokens are accepted without verification (loopback trust domain);
@@ -327,6 +357,16 @@ class RelayTransportV4:
         # supplies one via fetch_bundle_with_token. This fallback exists
         # for protocol-shape compatibility and fails closed without one.
         raise NetworkError("v4 bundle fetch requires a blind rate token")
+
+    # RT-03 anchor via the server storage-anchor API (device 0).
+    async def anchor_push(self, seq: int) -> None:
+        if not getattr(self, "_anchor_registered", False):
+            await self.client.register_storage_device(0)
+            self._anchor_registered = True
+        await self.client.push_storage_anchor(0, seq)
+
+    async def anchor_fetch(self) -> Optional[int]:
+        return await self.client.fetch_storage_anchor(0)
 
     async def send_frame(self, frame: bytes) -> None:
         envelope = json.loads(frame.decode("utf-8"))

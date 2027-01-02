@@ -155,6 +155,29 @@ toolchain drift, tracked here as a separate infra item. All other
   extended) — retries reuse one session/one `kem_ct`, responder
   decapsulation is stateless, consumption only on authenticated decrypt.
 
+## Final-review addendum (post-acceptance corrections)
+
+- **RT-03 anchor commit protocol:** `_persist()` is now anchor-FIRST
+  (push confirmed → snapshot write) under a global persistence lock, so
+  a crash between the steps leaves anchor > snapshot and the next start
+  refuses the stale snapshot instead of accepting it; `None`/failed
+  anchor fetch with existing state fails closed (no adoption with an
+  advanced anchor). Regressions: `TestRT03AnchorCommitOrdering`
+  (crash-after-push-before-write refusal, `None`-anchor refusal),
+  `TestRT03AnchorOutages` (fetch/push outages), `TestThreePartySnapshotRestore`.
+- **RT-05 consumption binding:** `self:opk_consumed` as a separate key
+  was removed — consumption lives only inside the anchor-committed
+  snapshot (marked in-memory on trial success, durable only via the
+  confirmed commit before delivery). Regressions:
+  `TestRT05CrashSemantics` (crash pre-commit recovers cleanly with
+  single durable use; rollback-to-pre-consumption refused at startup).
+- **Rate-stock privacy:** raw bearer tokens are persisted only inside
+  the snapshot when the store may hold secrets; plain stores never
+  receive them (`TestRateStockPrivacy` scans every stored value).
+- **RT-11 status corrected:** earlier "success" runs were `-runs=0`
+  compile-only and are superseded by real mutation evidence
+  (run 53288532225, per-target counts in the RT-11 row).
+
 ## Residual risks explicitly NOT closed here
 
 1. **Registration linkability** (control plane knows account↔token-hash batch) and **bundle-fetch target visibility** — documented design residuals of v4.0 (spec §9/§11), unchanged by this phase.

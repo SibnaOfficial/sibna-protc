@@ -201,9 +201,7 @@ class RelayTransport:
         delay = 0.6
         for _attempt in range(4):
             try:
-                await self.client._request(
-                    "POST", "/v1/storage/anchor", payload=payload, auth=True
-                )
+                await self.client._request("POST", "/v1/storage/anchor", payload=payload, auth=True)
                 return
             except NetworkError as exc:
                 if exc.status_code != 429 or _attempt == 3:
@@ -413,9 +411,7 @@ class RelayTransportV4:
         delay = 0.6
         for _attempt in range(4):
             try:
-                await self.client._request(
-                    "POST", "/v1/storage/anchor", payload=payload, auth=True
-                )
+                await self.client._request("POST", "/v1/storage/anchor", payload=payload, auth=True)
                 return
             except NetworkError as exc:
                 if exc.status_code != 429 or _attempt == 3:

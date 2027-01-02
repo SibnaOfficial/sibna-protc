@@ -47,15 +47,17 @@ impl SecureRandom {
 
         // MEMORY PINNING : Pin the entropy pool to RAM to prevent
         // it being swapped to disk where it could be recovered by an attacker.
-        #[cfg(windows)]
+        #[cfg(all(windows, not(miri)))]
         unsafe {
             use windows_sys::Win32::System::Memory::VirtualLock;
             let _ = VirtualLock(entropy_pool.as_ptr() as *const _, ENTROPY_POOL_SIZE);
         }
-        #[cfg(unix)]
+        #[cfg(all(unix, not(miri)))]
         unsafe {
             let _ = libc::mlock(entropy_pool.as_ptr() as *const _, ENTROPY_POOL_SIZE);
         }
+        // Under Miri the FFI lock calls are unmodelled; skip pinning
+        // (test-only environment, same treatment as secure_memory).
 
         Ok(Self {
             rng,

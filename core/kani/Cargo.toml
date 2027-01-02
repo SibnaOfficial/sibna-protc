@@ -7,7 +7,10 @@ edition = "2021"
 [workspace]
 
 [dependencies]
-kani = "0.67.0"
+# The `kani` library crate is not published to crates.io at tool-matching
+# versions (only 0.0.x placeholders exist there — the old "0.67.0"
+# requirement never resolved). Depend on the matching git tag instead.
+kani = { git = "https://github.com/model-checking/kani", tag = "v0.69.0" }
 sibna-core = { path = "..", features = ["pqc", "argon2", "std"] }
 x25519-dalek = { version = "2.0.1", features = ["reusable_secrets", "static_secrets", "zeroize"] }
 

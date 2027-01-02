@@ -406,10 +406,14 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cd core
-          for harness in kani_ratchet_replay_detection kani_handshake_role_determination kani_serialize_deserialize_state; do
-            echo "=== Running $harness ==="
-            cargo kani --harness $harness --default-unwind 10 2>&1 | tail -20
+          # Harnesses live in the standalone sibna-core-kani crate
+          # (core/kani) as bin targets; run all proofs per bin. The old
+          # invocation ran cargo-kani inside core/ (sibna-core), where no
+          # harness functions exist, so name matching always failed.
+          cd core/kani
+          for bin in harness_ratchet harness_handshake harness_serialization; do
+            echo "=== Running kani proofs in $bin ==="
+            cargo kani --bin $bin --default-unwind 10 2>&1 | tail -30
           done
 
   miri:
@@ -427,4 +431,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo miri test -p sibna-core --lib 2>&1 | tail -100
+          # SystemTime/random sources are isolation-blocked by default;
+          # disable isolation so crypto tests using SecureRandom can run
+          # (memory locking already cfg-stubbed out under Miri).
+          MIRIFLAGS="-Zmiri-disable-isolation" cargo miri test -p sibna-core --lib 2>&1 | tail -100

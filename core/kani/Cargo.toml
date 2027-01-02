@@ -9,4 +9,26 @@ edition = "2021"
 [dependencies]
 kani = "0.67.0"
 sibna-core = { path = "..", features = ["pqc", "argon2", "std"] }
-x25519-dalek = { workspace = true }
+x25519-dalek = { version = "2.0.1", features = ["reusable_secrets", "static_secrets", "zeroize"] }
+
+# Each harness file is its own bin target (discoverable by cargo-kani).
+[[bin]]
+name = "harness_ratchet"
+path = "harness_ratchet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "harness_handshake"
+path = "harness_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "harness_serialization"
+path = "harness_serialization.rs"
+test = false
+doc = false
+bench = false
